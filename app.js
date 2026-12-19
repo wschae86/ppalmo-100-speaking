@@ -666,6 +666,7 @@
       renderAnswerText(id, card);
       renderCompare(id, card);
       renderResult(id, card);
+      setStatus(card, '', '');
     });
 
     $('.rec-btn', card).addEventListener('click', function () {
