@@ -450,8 +450,9 @@
   }
   function alignWords(target, said) {
     var n = target.length, m = said.length;
+    var i, j;
     var dp = [];
-    for (var i = 0; i <= n; i++) dp.push(new Array(m + 1).fill(0));
+    for (i = 0; i <= n; i++) dp.push(new Array(m + 1).fill(0));
     for (i = n - 1; i >= 0; i--) {
       for (j = m - 1; j >= 0; j--) {
         dp[i][j] = target[i] === said[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
