@@ -254,6 +254,18 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
 
 .spoken-flag{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:800;color:var(--ok);margin-top:8px;background:var(--ok-bg);border-radius:99px;padding:2px 9px}
 
+/* unified 대화문 card */
+.talk-card .talk-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.talk-title{font-size:14px;font-weight:900;color:var(--navy)}
+.talk-title small{font-weight:600;font-size:11px;color:var(--muted);margin-left:4px}
+.talk-head .mini-btn{flex:0 0 auto;min-height:40px}
+.talk-lines{display:flex;flex-direction:column;gap:8px}
+.talk-line{background:#fbfaf4;border:1px solid #f0ead8;border-radius:12px;padding:10px 10px 8px}
+.talk-line-top{display:flex;align-items:flex-start;gap:10px}
+.talk-line .ko{font-size:17px}
+.talk-line .answer{margin-top:8px}
+.talk-card .compare{margin-top:10px;padding:10px 12px;border:1px solid #e3d6a3;border-radius:12px;background:#fffdf5}
+
 /* day nav */
 .day-nav{
   display:flex;gap:8px;justify-content:space-between;align-items:center;margin-top:22px;

@@ -63,10 +63,34 @@
     });
   });
 
+  // A 대화문 section is ONE study unit (id: `${dayNo}-talk`); DRILL IT / GO FURTHER
+  // items stay one unit each (id: `${dayNo}-${si}-${bi}-${ii}`).
+  function isTalkUnit(id) { return /-talk$/.test(String(id)); }
+  function talkLineIds(dayNo, si) {
+    var out = [];
+    var day = DAYS[dayNo - 1];
+    var sec = day && day.sections[si];
+    if (!sec) return out;
+    sec.subs.forEach(function (sub, bi) {
+      sub.items.forEach(function (it, ii) { out.push(dayNo + '-' + si + '-' + bi + '-' + ii); });
+    });
+    return out;
+  }
+  function unitDone(id) {
+    if (isTalkUnit(id)) {
+      if (state.spoken[id] && state.spoken[id].n > 0) return true;
+      // legacy: individual dialogue line ids spoken before the unified card existed
+      var dayNo = parseInt(id, 10);
+      return talkLineIds(dayNo, 0).some(function (lid) { return state.spoken[lid] && state.spoken[lid].n > 0; });
+    }
+    return !!(state.spoken[id] && state.spoken[id].n > 0);
+  }
   function dayIds(dayNo) {
     var out = [];
     var day = DAYS[dayNo - 1];
+    if (!day) return out;
     day.sections.forEach(function (sec, si) {
+      if (sec.type === '대화문') { out.push(dayNo + '-talk'); return; }
       sec.subs.forEach(function (sub, bi) {
         sub.items.forEach(function (it, ii) { out.push(dayNo + '-' + si + '-' + bi + '-' + ii); });
       });
@@ -75,14 +99,13 @@
   }
   function dayCounts(dayNo) {
     var ids = dayIds(dayNo), done = 0;
-    ids.forEach(function (id) { if (state.spoken[id] && state.spoken[id].n > 0) done++; });
+    ids.forEach(function (id) { if (unitDone(id)) done++; });
     return { done: done, total: ids.length };
   }
   function overallCounts() {
     var done = 0, total = 0;
-    Object.keys(ITEM_MAP).forEach(function (id) {
-      total++;
-      if (state.spoken[id] && state.spoken[id].n > 0) done++;
+    DAYS.forEach(function (day) {
+      dayIds(day.day).forEach(function (id) { total++; if (unitDone(id)) done++; });
     });
     return { done: done, total: total };
   }
@@ -179,12 +202,33 @@
     var s = state.transcripts[n];
     return s && s.said ? s.said : '';
   }
-  function getTarget(id) {
-    var c = state.customEn[id];
+  function getLineTarget(lineId) {
+    var c = state.customEn[lineId];
     if (c && c.trim()) return { text: c.trim(), custom: true };
-    var it = ITEM_MAP[id].item;
-    if (it.en && it.en.trim()) return { text: it.en.trim(), custom: false };
+    var info = ITEM_MAP[lineId];
+    var it = info && info.item;
+    if (it && it.en && it.en.trim()) return { text: it.en.trim(), custom: false };
     return null;
+  }
+  function talkTargets(id) {
+    var dayNo = parseInt(id, 10);
+    var out = [];
+    talkLineIds(dayNo, 0).forEach(function (lid) {
+      var t = getLineTarget(lid);
+      if (t) out.push(t);
+    });
+    return out;
+  }
+  function getTarget(id) {
+    if (isTalkUnit(id)) {
+      var parts = talkTargets(id);
+      if (!parts.length) return null;
+      return {
+        text: parts.map(function (p) { return p.text; }).join(' '),
+        custom: parts.some(function (p) { return p.custom; })
+      };
+    }
+    return getLineTarget(id);
   }
 
   /* ---------------- IndexedDB audio ---------------- */
@@ -330,7 +374,8 @@
     saveStateSoon();
     var card = document.getElementById('card-' + id);
     if (card) updateSpokenUI(id, card);
-    updateDayProgressUI(ITEM_MAP[id].day);
+    var dayNo = ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10);
+    if (dayNo) updateDayProgressUI(dayNo);
   }
 
   function updateDayProgressUI(dayNo) {
@@ -486,7 +531,13 @@
     box.innerHTML = html;
     box.hidden = false;
     var compare = $('.compare', card);
-    if (compare && !$('.answer', card).hidden) renderCompare(id, card);
+    if (compare) {
+      if (card.classList.contains('talk-card')) {
+        if (allTalkRevealed(card) && sayLabel(id) && getTarget(id)) renderCompare(id, card);
+      } else if (!$('.answer', card).hidden) {
+        renderCompare(id, card);
+      }
+    }
     // Show score summary without revealing the target words: show only numbers
     if (target && liveText === undefined) {
       var res = computeMatch(target.text, said);
@@ -834,6 +885,190 @@
     refreshAudioButtons(id, card);
   }
 
+  /* ---------------- unified 대화문 card ---------------- */
+  function talkCardHtml(day, dayNo, si, sec) {
+    var unitId = dayNo + '-talk';
+    var unitN = (state.spoken[unitId] && state.spoken[unitId].n) || 0;
+    var legacyN = talkLineIds(dayNo, si).reduce(function (s, lid) {
+      var x = state.spoken[lid];
+      return s + (x && x.n ? x.n : 0);
+    }, 0);
+    var totalN = unitN + legacyN;
+    var linesHtml = '';
+    sec.subs.forEach(function (sub, bi) {
+      if (sub.label) linesHtml += '<div class="sub-label">' + esc(sub.label) + '</div>';
+      sub.items.forEach(function (it, ii) {
+        var lineId = dayNo + '-' + si + '-' + bi + '-' + ii;
+        var spk = it.sp || 'A';
+        linesHtml += '<div class="talk-line" data-line-id="' + lineId + '">' +
+          '<div class="talk-line-top">' +
+            '<span class="badge sp-' + esc(spk) + '">' + esc(spk) + '</span>' +
+            '<p class="ko">' + esc(it.ko) + '</p>' +
+            '<button class="reveal-btn talk-reveal" type="button" data-line-id="' + lineId + '" aria-label="정답 보기" aria-pressed="false">💡</button>' +
+          '</div>' +
+          '<div class="answer talk-answer" hidden>' +
+            '<div class="answer-head"><span class="answer-tag">English</span><span class="answer-note"></span></div>' +
+            '<div class="answer-text"></div>' +
+            '<div class="answer-actions">' +
+              '<button class="mini-btn edit-btn" type="button" aria-label="정답 문장 적기">✏️ 정답 문장 적기</button>' +
+              '<button class="mini-btn reset-btn" type="button" hidden>기본값으로</button>' +
+            '</div>' +
+            '<div class="edit-area" hidden>' +
+              '<textarea rows="2" placeholder="영어 정답 문장을 적어 보세요 (저장하면 이 기기에 남아요)"></textarea>' +
+              '<div class="edit-btns"><button class="save-en" type="button">저장</button><button class="cancel-en" type="button">취소</button></div>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      });
+    });
+    return '<article class="card talk-card' + (totalN > 0 ? ' spoken' : '') + '" id="card-' + unitId + '" data-id="' + unitId + '" data-kind="talk" data-day="' + dayNo + '" data-si="' + si + '">' +
+      '<div class="talk-head">' +
+        '<span class="talk-title">💬 대화문 <small>A/B 전체를 한 번에 연습</small></span>' +
+        '<button type="button" class="mini-btn talk-all-btn" aria-pressed="false">전체 정답 보기</button>' +
+      '</div>' +
+      '<div class="talk-lines">' + linesHtml + '</div>' +
+      '<div class="compare" hidden></div>' +
+      '<div class="actions">' +
+        '<button class="act rec rec-btn" type="button">🎙 녹음</button>' +
+        '<button class="act play play-btn" type="button" disabled>▶ 재생</button>' +
+        '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
+        '<button class="act del del-btn" type="button" aria-label="녹음 삭제" hidden>🗑</button>' +
+      '</div>' +
+      '<div class="status"></div>' +
+      '<div class="result" hidden></div>' +
+      (totalN > 0 ? '<span class="spoken-flag">✅ 말해봄' + (totalN > 1 ? ' ×' + totalN : '') + '</span>' : '') +
+    '</article>';
+  }
+
+  function renderTalkLineAnswer(lineId, lineEl) {
+    var t = getLineTarget(lineId);
+    var textEl = $('.answer-text', lineEl);
+    var tagEl = $('.answer-tag', lineEl);
+    var noteEl = $('.answer-note', lineEl);
+    var resetBtn = $('.reset-btn', lineEl);
+    if (!textEl) return;
+    if (t) {
+      textEl.textContent = t.text;
+      textEl.classList.remove('empty');
+      tagEl.textContent = t.custom ? '내 정답 문장' : '책 정답';
+      noteEl.textContent = t.custom ? '직접 적은 문장으로 비교해요' : '';
+      resetBtn.hidden = !t.custom;
+      resetBtn.style.display = t.custom ? '' : 'none';
+    } else {
+      textEl.textContent = '아직 정답 문장이 없어요. ✏️ 버튼을 눌러 직접 적어 보세요.';
+      textEl.classList.add('empty');
+      tagEl.textContent = '정답 없음';
+      noteEl.textContent = '';
+      resetBtn.hidden = true;
+      resetBtn.style.display = 'none';
+    }
+  }
+
+  function allTalkRevealed(card) {
+    var rbs = $all('.talk-reveal', card);
+    return rbs.length > 0 && rbs.every(function (rb) { return rb.getAttribute('aria-pressed') === 'true'; });
+  }
+  function syncTalkAllBtn(card) {
+    var btn = $('.talk-all-btn', card);
+    if (!btn) return;
+    var all = allTalkRevealed(card);
+    btn.setAttribute('aria-pressed', all ? 'true' : 'false');
+    btn.textContent = all ? '전체 정답 숨기기' : '전체 정답 보기';
+  }
+  function renderTalkCompareIfVisible(card) {
+    var box = $('.compare', card);
+    if (!box) return;
+    var id = card.getAttribute('data-id');
+    if (!allTalkRevealed(card) || !sayLabel(id) || !getTarget(id)) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    renderCompare(id, card);
+  }
+  function toggleAllTalkAnswers(card) {
+    var on = !allTalkRevealed(card);
+    $all('.talk-reveal', card).forEach(function (rb) {
+      var lineEl = rb.closest('.talk-line');
+      var answer = $('.talk-answer', lineEl);
+      rb.setAttribute('aria-pressed', on ? 'true' : 'false');
+      rb.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
+      answer.hidden = !on;
+      if (on) renderTalkLineAnswer(rb.getAttribute('data-line-id'), lineEl);
+    });
+    syncTalkAllBtn(card);
+    renderTalkCompareIfVisible(card);
+  }
+
+  function bindTalkCard(card) {
+    var id = card.getAttribute('data-id');
+
+    $all('.talk-line', card).forEach(function (lineEl) {
+      var lineId = lineEl.getAttribute('data-line-id');
+      var rb = $('.talk-reveal', lineEl);
+      var answer = $('.talk-answer', lineEl);
+      var editArea = $('.edit-area', lineEl);
+      var textarea = $('textarea', editArea);
+
+      rb.addEventListener('click', function () {
+        var on = rb.getAttribute('aria-pressed') !== 'true';
+        rb.setAttribute('aria-pressed', on ? 'true' : 'false');
+        rb.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
+        answer.hidden = !on;
+        if (on) renderTalkLineAnswer(lineId, lineEl);
+        syncTalkAllBtn(card);
+        renderTalkCompareIfVisible(card);
+      });
+      $('.edit-btn', lineEl).addEventListener('click', function () {
+        var t = getLineTarget(lineId);
+        textarea.value = t ? t.text : '';
+        editArea.hidden = false;
+        textarea.focus();
+        try { textarea.setSelectionRange(textarea.value.length, textarea.value.length); } catch (e) {}
+      });
+      $('.cancel-en', lineEl).addEventListener('click', function () { editArea.hidden = true; });
+      $('.save-en', lineEl).addEventListener('click', function () {
+        var v = textarea.value.replace(/\s+/g, ' ').trim();
+        if (v) state.customEn[lineId] = v; else delete state.customEn[lineId];
+        saveStateSoon();
+        editArea.hidden = true;
+        renderTalkLineAnswer(lineId, lineEl);
+        renderTalkCompareIfVisible(card);
+      });
+      $('.reset-btn', lineEl).addEventListener('click', function () {
+        delete state.customEn[lineId];
+        saveStateSoon();
+        renderTalkLineAnswer(lineId, lineEl);
+        renderTalkCompareIfVisible(card);
+      });
+      renderTalkLineAnswer(lineId, lineEl);
+    });
+
+    $('.talk-all-btn', card).addEventListener('click', function () { toggleAllTalkAnswers(card); });
+
+    $('.rec-btn', card).addEventListener('click', function () {
+      if (activeRec && activeRec.id === id && activeRec.recorder.state !== 'inactive') { stopActiveRecording(); return; }
+      startRecording(id, card);
+    });
+    $('.play-btn', card).addEventListener('click', function () { playRecording(id, card); });
+    $('.stt-btn', card).addEventListener('click', function () {
+      if (activeSR && activeSR.id === id) { stopSR(); return; }
+      startSTT(id, card);
+    });
+    $('.del-btn', card).addEventListener('click', function () {
+      if (!window.confirm('이 대화문의 녹음을 지울까요?')) return;
+      dbDel(id).then(function () {
+        if (playingId === id) stopPlayer();
+        refreshAudioButtons(id, card);
+        setStatus(card, '녹음을 지웠어요.', '');
+      });
+    });
+
+    var said = sayLabel(id);
+    if (said) renderResult(id, card);
+    refreshAudioButtons(id, card);
+  }
+
   function renderDay(dayNo) {
     stopAllMedia(true);
     var day = DAYS[dayNo - 1];
@@ -853,13 +1088,17 @@
       var cls = sec.type === '대화문' ? 'talk' : sec.type === 'DRILL IT' ? 'drill' : 'further';
       var icon = sec.type === '대화문' ? '💬' : sec.type === 'DRILL IT' ? '🎯' : '🚀';
       secHtml += '<section class="sec"><h2 class="sec-title ' + cls + '"><span class="pill">' + esc(sec.type) + '</span>' + icon + '</h2>';
-      sec.subs.forEach(function (sub, bi) {
-        if (sub.label) secHtml += '<div class="sub-label">' + esc(sub.label) + '</div>';
-        sub.items.forEach(function (it, ii) {
-          var id = dayNo + '-' + si + '-' + bi + '-' + ii;
-          secHtml += cardHtml(ITEM_MAP[id]);
+      if (sec.type === '대화문') {
+        secHtml += talkCardHtml(day, dayNo, si, sec);
+      } else {
+        sec.subs.forEach(function (sub, bi) {
+          if (sub.label) secHtml += '<div class="sub-label">' + esc(sub.label) + '</div>';
+          sub.items.forEach(function (it, ii) {
+            var id = dayNo + '-' + si + '-' + bi + '-' + ii;
+            secHtml += cardHtml(ITEM_MAP[id]);
+          });
         });
-      });
+      }
       secHtml += '</section>';
     });
 
@@ -903,7 +1142,9 @@
       });
     }
 
-    $all('.card', app).forEach(bindCard);
+    $all('.card', app).forEach(function (card) {
+      if (card.classList.contains('talk-card')) bindTalkCard(card); else bindCard(card);
+    });
     var sbtn = document.getElementById('dayStudyBtn');
     if (sbtn) sbtn.addEventListener('click', function () { addStudyToday(dayNo); });
     var schips = document.getElementById('dayStudyChips');
@@ -937,7 +1178,7 @@
         '<div class="kicker">SPEAKING PRACTICE</div>' +
         '<h1>빨모쌤의 영어회화<br>기초표현 100</h1>' +
         '<p class="sub">복습노트의 문장을 소리 내어 말해 보세요 · 하루 한 표현</p>' +
-        '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span>' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 문장</span></div>' +
+        '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span>' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 항목</span></div>' +
         '<div class="bar"><i style="width:' + pct + '%"></i></div></div>' +
         '<div class="overall study-overview"><div class="overall-row"><span>📚 공부한 Day</span><span>' + st.days + ' / ' + DAYS.length + ' · 총 ' + st.total + '회</span></div>' +
         '<div class="bar study-bar"><i style="width:' + spct + '%"></i></div></div>' +
