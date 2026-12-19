@@ -281,7 +281,9 @@
   var playingUrl = null;
   var recPending = false;     // getUserMedia is in flight — blocks a second start
   var lastMediaStopAt = 0;    // last time tracks / playback / SR were released
+  var lastSrEndedAt = 0;      // last time SpeechRecognition ended/aborted (iOS keeps the mic busy)
   var IOS_AUDIO_RESET_MS = 150; // iOS Safari needs a beat to reset its audio session
+  var SR_COOLDOWN_MS = 650;     // wait this long after SpeechRecognition before getUserMedia
 
   function stopPlayer() {
     try { player.onended = null; } catch (e) {}
@@ -299,6 +301,7 @@
     // stopping keeps its pending save.
     if (discard && rec.recorder.state !== 'inactive') rec.discard = true;
     try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
+    stopPcmRecorder(rec.pcm, rec.discard);
     // Stop the tracks right after recorder.stop() so iOS releases the mic
     // before the next getUserMedia (onstop still fires and finalizes).
     try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
@@ -308,6 +311,7 @@
     if (!activeSR) return;
     if (discard) activeSR.discard = true;
     try { if (discard && activeSR.rec.abort) activeSR.rec.abort(); else activeSR.rec.stop(); } catch (e) {}
+    lastSrEndedAt = Date.now();
     lastMediaStopAt = Date.now();
   }
   function stopAllMedia(discard) {
@@ -321,6 +325,90 @@
     var list = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
     for (var i = 0; i < list.length; i++) if (MediaRecorder.isTypeSupported(list[i])) return list[i];
     return '';
+  }
+
+  /* ---------------- WebAudio PCM→WAV fallback recorder ---------------- */
+  // On iOS Safari MediaRecorder can emit a 0-byte blob (especially right after
+  // SpeechRecognition). Capture the same stream as raw PCM through WebAudio so
+  // a mono 16-bit WAV can be saved instead of failing with an empty recording.
+  function startPcmRecorder(stream) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    var ctx;
+    try { ctx = new AC(); } catch (e) { return null; }
+    var pcm = { ctx: ctx, src: null, proc: null, mute: null, buffers: [], length: 0, sampleRate: ctx.sampleRate || 44100, active: true, closed: false };
+    try {
+      var src = ctx.createMediaStreamSource(stream);
+      var proc = ctx.createScriptProcessor(4096, 1, 1);
+      var mute = ctx.createGain();
+      mute.gain.value = 0;
+      proc.onaudioprocess = function (ev) {
+        if (!pcm.active) return;
+        var ch = ev.inputBuffer.getChannelData(0);
+        var copy = new Float32Array(ch.length);
+        copy.set(ch);
+        pcm.buffers.push(copy);
+        pcm.length += copy.length;
+      };
+      src.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination); // needed for onaudioprocess to fire; gain 0 keeps it silent
+      pcm.src = src; pcm.proc = proc; pcm.mute = mute;
+    } catch (e) {
+      try { if (pcm.proc) pcm.proc.disconnect(); } catch (e2) {}
+      try { if (pcm.src) pcm.src.disconnect(); } catch (e2) {}
+      try { if (pcm.ctx && pcm.ctx.close) { var pr0 = pcm.ctx.close(); if (pr0 && pr0.catch) pr0.catch(function () {}); } } catch (e2) {}
+      return null;
+    }
+    if (ctx.state === 'suspended' && ctx.resume) {
+      try { var rp = ctx.resume(); if (rp && rp.catch) rp.catch(function () {}); } catch (e) {}
+    }
+    return pcm;
+  }
+  function stopPcmRecorder(pcm, dropBuffers) {
+    if (!pcm) return;
+    pcm.active = false;
+    if (dropBuffers) { pcm.buffers = []; pcm.length = 0; }
+    if (pcm.closed) return;
+    pcm.closed = true;
+    try { if (pcm.proc) { pcm.proc.onaudioprocess = null; pcm.proc.disconnect(); } } catch (e) {}
+    try { if (pcm.src) pcm.src.disconnect(); } catch (e) {}
+    try { if (pcm.mute) pcm.mute.disconnect(); } catch (e) {}
+    try {
+      if (pcm.ctx && pcm.ctx.state !== 'closed' && pcm.ctx.close) {
+        var pr = pcm.ctx.close();
+        if (pr && pr.catch) pr.catch(function () {});
+      }
+    } catch (e) {}
+  }
+  function encodeWav(chunks, totalLen, sampleRate) {
+    var dataLen = totalLen * 2;
+    var buf = new ArrayBuffer(44 + dataLen);
+    var view = new DataView(buf);
+    function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataLen, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);       // fmt chunk size
+    view.setUint16(20, 1, true);        // PCM
+    view.setUint16(22, 1, true);        // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true); // byte rate
+    view.setUint16(32, 2, true);        // block align
+    view.setUint16(34, 16, true);       // bits per sample
+    writeStr(36, 'data');
+    view.setUint32(40, dataLen, true);
+    var off = 44;
+    for (var c = 0; c < chunks.length; c++) {
+      var ch = chunks[c];
+      for (var k = 0; k < ch.length; k++) {
+        var s = Math.max(-1, Math.min(1, ch[k]));
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+        off += 2;
+      }
+    }
+    return new Blob([buf], { type: 'audio/wav' });
   }
 
   /* ---------------- cards UI ---------------- */
@@ -586,6 +674,10 @@
     setStatus(card, '마이크를 준비하고 있어요…', 'info');
     // Wait a beat before getUserMedia so the iOS audio session fully resets
     // after any previous recorder / speech recognition / playback.
+    // iOS keeps the mic session busy after SpeechRecognition stops, so wait
+    // longer (up to 650ms) right after an SR session.
+    var sinceSr = lastSrEndedAt ? (Date.now() - lastSrEndedAt) : 999999;
+    var waitMs = Math.max(IOS_AUDIO_RESET_MS, sinceSr < SR_COOLDOWN_MS ? (SR_COOLDOWN_MS - sinceSr) : 0);
     setTimeout(function () {
       navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
         recPending = false;
@@ -598,7 +690,8 @@
         if (!recorder) {
           try { recorder = new MediaRecorder(stream); } catch (e2) { stream.getTracks().forEach(function (t) { t.stop(); }); setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
         }
-        var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null };
+        var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null, pcm: null };
+        rec.pcm = startPcmRecorder(stream);
         activeRec = rec;
         recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) rec.chunks.push(ev.data); };
         recorder.onstop = function () { finalizeRecording(rec); };
@@ -610,7 +703,7 @@
         var started = false;
         try { recorder.start(250); started = true; } catch (e) {}
         if (!started) { try { recorder.start(); started = true; } catch (e2) {} }
-        if (!started) { stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
+        if (!started) { stopPcmRecorder(rec.pcm, true); stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
         card.classList.add('recording');
         setRecBtn(card, true);
         rec.timer = setInterval(function () {
@@ -623,7 +716,7 @@
         if (err && err.name === 'NotFoundError') msg = '마이크를 찾을 수 없어요.';
         setStatus(card, msg, 'err');
       });
-    }, IOS_AUDIO_RESET_MS);
+    }, waitMs);
   }
   function stopActiveRecording() {
     if (!activeRec) return;
@@ -631,10 +724,12 @@
     // Flush what is buffered so far — on iOS Safari data can arrive only late
     try { if (rec.recorder.state === 'recording') rec.recorder.requestData(); } catch (e) {}
     try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
+    stopPcmRecorder(rec.pcm, false);
     lastMediaStopAt = Date.now();
   }
   function finalizeRecording(rec) {
     if (rec.timer) clearInterval(rec.timer);
+    stopPcmRecorder(rec.pcm, false);
     try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
     if (activeRec === rec) activeRec = null;
     lastMediaStopAt = Date.now();
@@ -643,7 +738,10 @@
       card.classList.remove('recording');
       setRecBtn(card, false);
     }
-    if (rec.discard) return;
+    if (rec.discard) {
+      if (rec.pcm) { rec.pcm.buffers = []; rec.pcm.length = 0; }
+      return;
+    }
     var dur = Date.now() - rec.startAt;
     var finished = false;
     function save() {
@@ -651,6 +749,19 @@
       finished = true;
       var btype = rec.recorder.mimeType || (rec.chunks[0] && rec.chunks[0].type) || 'audio/mp4';
       var blob = new Blob(rec.chunks, { type: btype });
+      if (!blob.size) {
+        // MediaRecorder produced nothing (seen on iOS Safari right after
+        // SpeechRecognition) — fall back to the WebAudio PCM recording as WAV.
+        var pcm = rec.pcm;
+        if (pcm && pcm.length > 0) {
+          try {
+            var wav = encodeWav(pcm.buffers, pcm.length, pcm.sampleRate);
+            if (wav && wav.size > 44) blob = wav;
+          } catch (e) {}
+          pcm.buffers = [];
+          pcm.length = 0;
+        }
+      }
       if (!blob.size) {
         if (card) setStatus(card, '녹음이 비어 있어요. 다시 시도해 주세요.', 'err');
         return;
@@ -713,9 +824,10 @@
       }
       if (live) renderResult(id, card, live);
     };
-    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
+    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; lastSrEndedAt = Date.now(); };
     rec.onend = function () {
       st.ended = true;
+      lastSrEndedAt = Date.now();
       if (activeSR === st) activeSR = null;
       card.classList.remove('listening');
       setSttBtn(card, false);
