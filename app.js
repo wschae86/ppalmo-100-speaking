@@ -408,7 +408,15 @@
     btn.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
     btn.textContent = '💡';
     answer.hidden = !on;
-    if (on) renderCompare(id, card);
+    var compare = $('.compare', card);
+    if (on) {
+      renderCompare(id, card);
+    } else if (compare) {
+      compare.hidden = true;
+      compare.innerHTML = '';
+    }
+    var result = $('.result', card);
+    if (result && !result.hidden) renderResult(id, card);
   }
 
   /* ---------------- comparison ---------------- */
@@ -477,11 +485,11 @@
     return { ops: ops, ok: ok, total: tw.length, score: ok / tw.length };
   }
 
-  function renderCompare(id, card) {
+  function renderCompare(id, card, saidText) {
     var box = $('.compare', card);
     if (!box) return;
     var target = getTarget(id);
-    var said = sayLabel(id);
+    var said = saidText !== undefined ? String(saidText || '').trim() : sayLabel(id);
     if (!target || !said) { box.hidden = true; box.innerHTML = ''; return; }
     var res = computeMatch(target.text, said);
     if (!res) { box.hidden = true; return; }
@@ -507,14 +515,29 @@
   }
 
   /* ---------------- result block ---------------- */
+  function isAnswerRevealed(card) {
+    if (card.classList.contains('talk-card')) return allTalkRevealed(card);
+    var answer = $('.answer', card);
+    return !!answer && !answer.hidden;
+  }
   function renderResult(id, card, liveText) {
     var box = $('.result', card);
-    var said = liveText !== undefined ? liveText : sayLabel(id);
+    if (!box) return;
+    var said = String((liveText !== undefined ? liveText : sayLabel(id)) || '').trim();
     if (!said) { box.hidden = true; box.innerHTML = ''; return; }
     var target = getTarget(id);
+    var revealed = isAnswerRevealed(card);
     var html = '<div class="said-label">내가 말한 것</div><div class="said">' + esc(said) + '</div>';
     if (target) {
-      html += '<div class="hint">💡 점수는 여기 보이고, 단어별 비교는 💡 버튼으로 정답을 보면 함께 보여요.</div>';
+      // Always show the numeric score right away (numbers only, no answer words).
+      var res = computeMatch(target.text, said);
+      if (res) {
+        var pct = Math.round(res.score * 100);
+        html += '<div class="hint" style="color:#0a5f92;font-weight:700">일치율 ' + pct + '% · ' + res.ok + '/' + res.total + ' 단어 일치</div>';
+      }
+      if (!revealed) {
+        html += '<div class="hint">💡 버튼을 눌러 정답을 열면 단어별 비교가 나와요.</div>';
+      }
     } else if (liveText === undefined) {
       html += '<div class="hint">✏️ 정답 문장을 직접 적어 두면 말한 문장과 비교해 줄게요.</div>';
     }
@@ -522,23 +545,8 @@
     box.hidden = false;
     var compare = $('.compare', card);
     if (compare) {
-      if (card.classList.contains('talk-card')) {
-        if (allTalkRevealed(card) && sayLabel(id) && getTarget(id)) renderCompare(id, card);
-      } else if (!$('.answer', card).hidden) {
-        renderCompare(id, card);
-      }
-    }
-    // Show score summary without revealing the target words: show only numbers
-    if (target && liveText === undefined) {
-      var res = computeMatch(target.text, said);
-      if (res) {
-        var pct = Math.round(res.score * 100);
-        var hint = document.createElement('div');
-        hint.className = 'hint';
-        hint.style.color = '#0a5f92'; hint.style.fontWeight = '700';
-        hint.textContent = '일치율 ' + pct + '% · ' + res.ok + '/' + res.total + ' 단어 일치';
-        box.insertBefore(hint, box.children[2] || null);
-      }
+      if (revealed && target) renderCompare(id, card, said);
+      else { compare.hidden = true; compare.innerHTML = ''; }
     }
   }
 
@@ -670,7 +678,7 @@
       return;
     }
     stopAllMedia(true);
-    var st = { id: id, rec: null, finalText: '', interimText: '', card: card, error: null };
+    var st = { id: id, rec: null, finalText: '', interimText: '', lastLive: '', card: card, error: null, ended: false, finished: false };
     var rec;
     try { rec = new SR(); } catch (e) { setStatus(card, '음성 인식을 시작할 수 없어요.', 'err'); return; }
     st.rec = rec;
@@ -686,23 +694,32 @@
     };
     rec.onresult = function (ev) {
       var fin = '', inter = '';
-      for (var i = ev.resultIndex; i < ev.results.length; i++) {
+      // Rebuild from the full result list so repeated / re-sent events never duplicate words.
+      for (var i = 0; i < ev.results.length; i++) {
         var r = ev.results[i];
         if (r.isFinal) fin += r[0].transcript + ' ';
         else inter += r[0].transcript + ' ';
       }
-      if (fin.trim()) st.finalText = (st.finalText + ' ' + fin.trim()).trim();
+      st.finalText = fin.trim();
       st.interimText = inter.trim();
       var live = (st.finalText + ' ' + st.interimText).trim();
-      renderResult(id, card, live);
+      if (live) st.lastLive = live;
+      if (st.ended) {
+        // iOS Safari can deliver the last result after onend (especially when
+        // the user taps 인식 중지) — save it and render the score now.
+        if (live) finishRecognition(st, live);
+        return;
+      }
+      if (live) renderResult(id, card, live);
     };
     rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
     rec.onend = function () {
+      st.ended = true;
       if (activeSR === st) activeSR = null;
       card.classList.remove('listening');
       setSttBtn(card, false);
       if (st.discard) { setStatus(card, '', ''); return; }
-      var said = (st.finalText || st.interimText).trim();
+      var said = (st.finalText || st.interimText || st.lastLive || '').trim();
       if (said) {
         finishRecognition(st, said);
       } else {
@@ -715,16 +732,27 @@
           'aborted': '인식을 멈췄어요.'
         };
         setStatus(card, map[st.error] || '음성 인식에 실패했어요. 다시 시도해 주세요.', st.error === 'aborted' ? 'info' : 'err');
-        if (!sayLabel(id)) { var box = $('.result', card); if (box) { box.hidden = true; box.innerHTML = ''; } }
+        if (sayLabel(id)) {
+          renderResult(id, card);
+        } else {
+          var box = $('.result', card);
+          if (box) { box.hidden = true; box.innerHTML = ''; }
+        }
       }
     };
     try { rec.start(); } catch (e) { activeSR = null; setStatus(card, '음성 인식을 시작할 수 없어요. 다시 시도해 주세요.', 'err'); }
   }
   function finishRecognition(st, said) {
+    said = String(said || '').replace(/\s+/g, ' ').trim();
+    if (!said) return;
     state.transcripts[st.id] = { said: said, at: Date.now() };
     saveStateSoon();
-    markSpoken(st.id, { type: 'stt', transcript: said });
-    var card = st.card;
+    if (!st.finished) {
+      st.finished = true;
+      markSpoken(st.id, { type: 'stt', transcript: said });
+    }
+    var card = st.card || document.getElementById('card-' + st.id);
+    if (!card) return;
     setStatus(card, '', '');
     renderResult(st.id, card);
   }
@@ -972,9 +1000,11 @@
     if (!allTalkRevealed(card) || !sayLabel(id) || !getTarget(id)) {
       box.hidden = true;
       box.innerHTML = '';
-      return;
+    } else {
+      renderCompare(id, card);
     }
-    renderCompare(id, card);
+    var result = $('.result', card);
+    if (result && !result.hidden) renderResult(id, card);
   }
   function toggleAllTalkAnswers(card) {
     var on = !allTalkRevealed(card);
