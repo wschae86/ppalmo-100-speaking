@@ -18,11 +18,12 @@
           s.customEn = s.customEn || {};
           s.transcripts = s.transcripts || {};
           s.studyLogs = s.studyLogs || {};
+          s.recall = s.recall || {};
           return s;
         }
       }
     } catch (e) {}
-    return { spoken: {}, customEn: {}, transcripts: {}, studyLogs: {}, lastDay: null };
+    return { spoken: {}, customEn: {}, transcripts: {}, studyLogs: {}, recall: {}, lastDay: null };
   }
   var state = loadState();
   var saveStateSoon = (function () {
@@ -221,194 +222,16 @@
     return getLineTarget(id);
   }
 
-  /* ---------------- IndexedDB audio ---------------- */
-  var DB_NAME = 'ppalmo100-audio', STORE = 'recordings', dbPromise = null;
-  var memAudio = {}; // fallback when IndexedDB is unavailable
-  function openDB() {
-    if (!dbPromise) {
-      dbPromise = new Promise(function (res, rej) {
-        try {
-          var req = indexedDB.open(DB_NAME, 1);
-          req.onupgradeneeded = function () {
-            if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: 'id' });
-          };
-          req.onsuccess = function () { res(req.result); };
-          req.onerror = function () { rej(req.error); };
-        } catch (e) { rej(e); }
-      });
-    }
-    return dbPromise;
-  }
-  function dbGet(id) {
-    if (memAudio[id]) return Promise.resolve(memAudio[id]);
-    return openDB().then(function (db) {
-      return new Promise(function (res, rej) {
-        var tx = db.transaction(STORE, 'readonly');
-        var r = tx.objectStore(STORE).get(id);
-        r.onsuccess = function () { res(r.result || null); };
-        r.onerror = function () { rej(r.error); };
-      });
-    }).catch(function () { return null; });
-  }
-  function dbPut(rec) {
-    memAudio[rec.id] = rec;
-    return openDB().then(function (db) {
-      return new Promise(function (res, rej) {
-        var tx = db.transaction(STORE, 'readwrite');
-        tx.objectStore(STORE).put(rec);
-        tx.oncomplete = function () { res(true); };
-        tx.onerror = function () { rej(tx.error); };
-      });
-    }).catch(function () { return false; });
-  }
-  function dbDel(id) {
-    delete memAudio[id];
-    return openDB().then(function (db) {
-      return new Promise(function (res) {
-        var tx = db.transaction(STORE, 'readwrite');
-        tx.objectStore(STORE).delete(id);
-        tx.oncomplete = function () { res(true); };
-        tx.onerror = function () { res(false); };
-      });
-    }).catch(function () { return false; });
-  }
+  /* ---------------- speech recognition session ---------------- */
+  var activeSR = null;    // {id, rec, finalText, interimText, lastLive, card, error, ended, finished, discard}
 
-  /* ---------------- media managers ---------------- */
-  var activeRec = null;   // {id, recorder, stream, chunks, startAt, card, timer, discard}
-  var activeSR = null;    // {id, rec, finalText, interimText, card, error}
-  var player = new Audio();
-  var playingId = null;
-  var playingUrl = null;
-  var recPending = false;     // getUserMedia is in flight — blocks a second start
-  var lastMediaStopAt = 0;    // last time tracks / playback / SR were released
-  var lastSrEndedAt = 0;      // last time SpeechRecognition ended/aborted (iOS keeps the mic busy)
-  var IOS_AUDIO_RESET_MS = 150; // iOS Safari needs a beat to reset its audio session
-  var SR_COOLDOWN_MS = 650;     // wait this long after SpeechRecognition before getUserMedia
-
-  function stopPlayer() {
-    try { player.onended = null; } catch (e) {}
-    try { player.pause(); } catch (e) {}
-    // Drop the source and reload so iOS Safari releases the playback audio session
-    try { player.removeAttribute('src'); player.load(); } catch (e) {}
-    if (playingUrl) { try { URL.revokeObjectURL(playingUrl); } catch (e) {} }
-    playingUrl = null; playingId = null;
-    lastMediaStopAt = Date.now();
-  }
-  function stopRecorder(discard) {
-    if (!activeRec) return;
-    var rec = activeRec;
-    // Only a recorder that is still running is cancelled; one that is already
-    // stopping keeps its pending save.
-    if (discard && rec.recorder.state !== 'inactive') rec.discard = true;
-    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
-    stopPcmRecorder(rec.pcm, rec.discard);
-    // Stop the tracks right after recorder.stop() so iOS releases the mic
-    // before the next getUserMedia (onstop still fires and finalizes).
-    try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-    lastMediaStopAt = Date.now();
-  }
   function stopSR(discard) {
     if (!activeSR) return;
     if (discard) activeSR.discard = true;
     try { if (discard && activeSR.rec.abort) activeSR.rec.abort(); else activeSR.rec.stop(); } catch (e) {}
-    lastSrEndedAt = Date.now();
-    lastMediaStopAt = Date.now();
   }
   function stopAllMedia(discard) {
-    stopPlayer();
-    stopRecorder(discard !== false);
     stopSR(discard !== false);
-  }
-
-  function pickRecMime() {
-    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
-    var list = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
-    for (var i = 0; i < list.length; i++) if (MediaRecorder.isTypeSupported(list[i])) return list[i];
-    return '';
-  }
-
-  /* ---------------- WebAudio PCM→WAV fallback recorder ---------------- */
-  // On iOS Safari MediaRecorder can emit a 0-byte blob (especially right after
-  // SpeechRecognition). Capture the same stream as raw PCM through WebAudio so
-  // a mono 16-bit WAV can be saved instead of failing with an empty recording.
-  function startPcmRecorder(stream) {
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    var ctx;
-    try { ctx = new AC(); } catch (e) { return null; }
-    var pcm = { ctx: ctx, src: null, proc: null, mute: null, buffers: [], length: 0, sampleRate: ctx.sampleRate || 44100, active: true, closed: false };
-    try {
-      var src = ctx.createMediaStreamSource(stream);
-      var proc = ctx.createScriptProcessor(4096, 1, 1);
-      var mute = ctx.createGain();
-      mute.gain.value = 0;
-      proc.onaudioprocess = function (ev) {
-        if (!pcm.active) return;
-        var ch = ev.inputBuffer.getChannelData(0);
-        var copy = new Float32Array(ch.length);
-        copy.set(ch);
-        pcm.buffers.push(copy);
-        pcm.length += copy.length;
-      };
-      src.connect(proc);
-      proc.connect(mute);
-      mute.connect(ctx.destination); // needed for onaudioprocess to fire; gain 0 keeps it silent
-      pcm.src = src; pcm.proc = proc; pcm.mute = mute;
-    } catch (e) {
-      try { if (pcm.proc) pcm.proc.disconnect(); } catch (e2) {}
-      try { if (pcm.src) pcm.src.disconnect(); } catch (e2) {}
-      try { if (pcm.ctx && pcm.ctx.close) { var pr0 = pcm.ctx.close(); if (pr0 && pr0.catch) pr0.catch(function () {}); } } catch (e2) {}
-      return null;
-    }
-    if (ctx.state === 'suspended' && ctx.resume) {
-      try { var rp = ctx.resume(); if (rp && rp.catch) rp.catch(function () {}); } catch (e) {}
-    }
-    return pcm;
-  }
-  function stopPcmRecorder(pcm, dropBuffers) {
-    if (!pcm) return;
-    pcm.active = false;
-    if (dropBuffers) { pcm.buffers = []; pcm.length = 0; }
-    if (pcm.closed) return;
-    pcm.closed = true;
-    try { if (pcm.proc) { pcm.proc.onaudioprocess = null; pcm.proc.disconnect(); } } catch (e) {}
-    try { if (pcm.src) pcm.src.disconnect(); } catch (e) {}
-    try { if (pcm.mute) pcm.mute.disconnect(); } catch (e) {}
-    try {
-      if (pcm.ctx && pcm.ctx.state !== 'closed' && pcm.ctx.close) {
-        var pr = pcm.ctx.close();
-        if (pr && pr.catch) pr.catch(function () {});
-      }
-    } catch (e) {}
-  }
-  function encodeWav(chunks, totalLen, sampleRate) {
-    var dataLen = totalLen * 2;
-    var buf = new ArrayBuffer(44 + dataLen);
-    var view = new DataView(buf);
-    function writeStr(off, s) { for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); }
-    writeStr(0, 'RIFF');
-    view.setUint32(4, 36 + dataLen, true);
-    writeStr(8, 'WAVE');
-    writeStr(12, 'fmt ');
-    view.setUint32(16, 16, true);       // fmt chunk size
-    view.setUint16(20, 1, true);        // PCM
-    view.setUint16(22, 1, true);        // mono
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true); // byte rate
-    view.setUint16(32, 2, true);        // block align
-    view.setUint16(34, 16, true);       // bits per sample
-    writeStr(36, 'data');
-    view.setUint32(40, dataLen, true);
-    var off = 44;
-    for (var c = 0; c < chunks.length; c++) {
-      var ch = chunks[c];
-      for (var k = 0; k < ch.length; k++) {
-        var s = Math.max(-1, Math.min(1, ch[k]));
-        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-        off += 2;
-      }
-    }
-    return new Blob([buf], { type: 'audio/wav' });
   }
 
   /* ---------------- cards UI ---------------- */
@@ -639,154 +462,120 @@
     }
   }
 
-  /* ---------------- recording ---------------- */
-  function setRecBtn(card, on, text) {
-    var btn = $('.rec-btn', card);
-    if (!btn) return;
-    btn.classList.toggle('on', !!on);
-    btn.textContent = text || (on ? '⏹ 녹음 중지' : '🎙 녹음');
-  }
+  /* ---------------- speech recognition controls ---------------- */
   function setSttBtn(card, on) {
     var btn = $('.stt-btn', card);
     if (!btn) return;
     btn.classList.toggle('on', !!on);
     btn.textContent = on ? '⏹ 인식 중지' : '🎤 말해보기';
   }
-  function refreshAudioButtons(id, card) {
-    var playBtn = $('.play-btn', card);
-    var delBtn = $('.del-btn', card);
-    dbGet(id).then(function (rec) {
-      var has = !!(rec && rec.blob);
-      if (has) memAudio[id] = rec;
-      if (playBtn) playBtn.disabled = !has;
-      if (delBtn) delBtn.hidden = !has;
+
+  /* ---------------- recall (⚡ 바로 생각남 / 🤔 막힘) ---------------- */
+  function recallButtonsHtml(id) {
+    var v = state.recall[id] || '';
+    return '<button class="act recall recall-ok' + (v === 'ok' ? ' on' : '') + '" type="button" data-recall="ok" aria-pressed="' + (v === 'ok' ? 'true' : 'false') + '">⚡ 바로 생각남</button>' +
+      '<button class="act recall recall-stuck' + (v === 'stuck' ? ' on' : '') + '" type="button" data-recall="stuck" aria-pressed="' + (v === 'stuck' ? 'true' : 'false') + '">🤔 막힘</button>';
+  }
+  function syncRecallUI(id, card) {
+    var v = state.recall[id] || '';
+    $all('.recall', card).forEach(function (b) {
+      var on = v === b.getAttribute('data-recall');
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   }
-
-  function startRecording(id, card) {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-      setStatus(card, '이 브라우저에서는 녹음을 지원하지 않아요.', 'err');
-      return;
-    }
-    if (recPending) return;
-    recPending = true;
-    stopAllMedia(true);
-    setStatus(card, '마이크를 준비하고 있어요…', 'info');
-    // Wait a beat before getUserMedia so the iOS audio session fully resets
-    // after any previous recorder / speech recognition / playback.
-    // iOS keeps the mic session busy after SpeechRecognition stops, so wait
-    // longer (up to 650ms) right after an SR session.
-    var sinceSr = lastSrEndedAt ? (Date.now() - lastSrEndedAt) : 999999;
-    var waitMs = Math.max(IOS_AUDIO_RESET_MS, sinceSr < SR_COOLDOWN_MS ? (SR_COOLDOWN_MS - sinceSr) : 0);
-    setTimeout(function () {
-      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-        recPending = false;
-        if (card && !document.body.contains(card)) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
-        var mime = pickRecMime();
-        var recorder = null;
-        if (mime) {
-          try { recorder = new MediaRecorder(stream, { mimeType: mime }); } catch (e) { recorder = null; }
-        }
-        if (!recorder) {
-          try { recorder = new MediaRecorder(stream); } catch (e2) { stream.getTracks().forEach(function (t) { t.stop(); }); setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
-        }
-        var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null, pcm: null };
-        rec.pcm = startPcmRecorder(stream);
-        activeRec = rec;
-        recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) rec.chunks.push(ev.data); };
-        recorder.onstop = function () { finalizeRecording(rec); };
-        recorder.onerror = function () {
-          if (activeRec === rec) rec.discard = true;
-          setStatus(card, '녹음 중 문제가 생겼어요. 다시 시도해 주세요.', 'err');
-        };
-        // 250ms timeslice so audio arrives steadily instead of only at stop()
-        var started = false;
-        try { recorder.start(250); started = true; } catch (e) {}
-        if (!started) { try { recorder.start(); started = true; } catch (e2) {} }
-        if (!started) { stopPcmRecorder(rec.pcm, true); stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
-        card.classList.add('recording');
-        setRecBtn(card, true);
-        rec.timer = setInterval(function () {
-          setStatus(card, '● 녹음 중… ' + fmtDur(Date.now() - rec.startAt) + ' · 버튼을 누르면 멈춰요', 'rec');
-        }, 250);
-        setStatus(card, '● 녹음 중… 0:00 · 버튼을 누르면 멈춰요', 'rec');
-      }).catch(function (err) {
-        recPending = false;
-        var msg = '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.';
-        if (err && err.name === 'NotFoundError') msg = '마이크를 찾을 수 없어요.';
-        setStatus(card, msg, 'err');
-      });
-    }, waitMs);
+  function toggleRecall(id, val, card) {
+    if (state.recall[id] === val) delete state.recall[id];
+    else state.recall[id] = val;
+    saveStateNow();
+    if (card) syncRecallUI(id, card);
   }
-  function stopActiveRecording() {
-    if (!activeRec) return;
-    var rec = activeRec;
-    // Flush what is buffered so far — on iOS Safari data can arrive only late
-    try { if (rec.recorder.state === 'recording') rec.recorder.requestData(); } catch (e) {}
-    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
-    stopPcmRecorder(rec.pcm, false);
-    lastMediaStopAt = Date.now();
+  function bindRecallButtons(id, card) {
+    $all('.recall', card).forEach(function (b) {
+      b.addEventListener('click', function () { toggleRecall(id, b.getAttribute('data-recall'), card); });
+    });
   }
-  function finalizeRecording(rec) {
-    if (rec.timer) clearInterval(rec.timer);
-    stopPcmRecorder(rec.pcm, false);
-    try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
-    if (activeRec === rec) activeRec = null;
-    lastMediaStopAt = Date.now();
-    var card = rec.card || document.getElementById('card-' + rec.id);
-    if (card) {
-      card.classList.remove('recording');
-      setRecBtn(card, false);
+  function stuckIds() {
+    var out = [];
+    DAYS.forEach(function (day) {
+      dayIds(day.day).forEach(function (id) { if (state.recall[id] === 'stuck') out.push(id); });
+    });
+    return out;
+  }
+  function idDayNo(id) {
+    if (isTalkUnit(id)) return parseInt(id, 10);
+    var inf = ITEM_MAP[id];
+    return inf ? inf.day : parseInt(id, 10);
+  }
+  function idPromptKo(id) {
+    if (isTalkUnit(id)) {
+      var dayNo = parseInt(id, 10);
+      return talkLineIds(dayNo, 0).map(function (lid) {
+        var info = ITEM_MAP[lid];
+        return info ? info.item.ko : '';
+      }).filter(Boolean).join(' / ');
     }
-    if (rec.discard) {
-      if (rec.pcm) { rec.pcm.buffers = []; rec.pcm.length = 0; }
-      return;
+    var inf = ITEM_MAP[id];
+    return inf ? inf.item.ko : '';
+  }
+  function stuckListHtml(ids) {
+    if (!ids.length) {
+      return '<div class="empty-state">아직 막힌 문장이 없어요.<br>Day에서 문장을 말해 보다가 <b>🤔 막힘</b>을 눌러 두면 여기에 모여요.</div>';
     }
-    var dur = Date.now() - rec.startAt;
-    var finished = false;
-    function save() {
-      if (finished) return;
-      finished = true;
-      var btype = rec.recorder.mimeType || (rec.chunks[0] && rec.chunks[0].type) || 'audio/mp4';
-      var blob = new Blob(rec.chunks, { type: btype });
-      if (!blob.size) {
-        // MediaRecorder produced nothing (seen on iOS Safari right after
-        // SpeechRecognition) — fall back to the WebAudio PCM recording as WAV.
-        var pcm = rec.pcm;
-        if (pcm && pcm.length > 0) {
-          try {
-            var wav = encodeWav(pcm.buffers, pcm.length, pcm.sampleRate);
-            if (wav && wav.size > 44) blob = wav;
-          } catch (e) {}
-          pcm.buffers = [];
-          pcm.length = 0;
-        }
-      }
-      if (!blob.size) {
-        if (card) setStatus(card, '녹음이 비어 있어요. 다시 시도해 주세요.', 'err');
-        return;
-      }
-      dbPut({ id: rec.id, blob: blob, mime: blob.type, updatedAt: Date.now(), duration: dur }).then(function () {
-        if (card) {
-          setStatus(card, '녹음 저장됨 · ' + fmtDur(dur), '');
-          refreshAudioButtons(rec.id, card);
-        }
-        markSpoken(rec.id, { type: 'record' });
+    return ids.map(function (id) {
+      var dayNo = idDayNo(id);
+      var day = DAYS[dayNo - 1];
+      var t = getTarget(id);
+      var ko = idPromptKo(id);
+      return '<article class="stuck-item" data-id="' + esc(id) + '">' +
+        '<div class="stuck-top">' +
+          '<a class="day-badge" href="#/day/' + dayNo + '">DAY ' + String(dayNo).padStart(3, '0') + '</a>' +
+          '<span class="stuck-daytitle">' + esc(day ? day.title : '') + (isTalkUnit(id) ? ' · 💬 대화문' : '') + '</span>' +
+          '<button class="mini-btn stuck-answer-btn" type="button" aria-pressed="false">💡 정답 보기</button>' +
+        '</div>' +
+        '<p class="ko">' + esc(ko) + '</p>' +
+        '<div class="stuck-answer" hidden>' + (t ? '<div class="answer-text">' + esc(t.text) + '</div>' : '<div class="answer-text empty">아직 정답 문장이 없어요. Day에서 ✏️로 직접 적어 보세요.</div>') + '</div>' +
+        '<div class="stuck-actions">' +
+          '<a class="act speak-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">🎤 말해보기</a>' +
+          '<button class="act resolved-btn" type="button">⚡ 해결됨</button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+  }
+  function bindStuckList(root) {
+    $all('.stuck-item', root).forEach(function (item) {
+      var id = item.getAttribute('data-id');
+      var ab = $('.stuck-answer-btn', item);
+      var ans = $('.stuck-answer', item);
+      ab.addEventListener('click', function () {
+        var on = ans.hidden;
+        ans.hidden = !on;
+        ab.setAttribute('aria-pressed', on ? 'true' : 'false');
+        ab.textContent = on ? '💡 정답 숨기기' : '💡 정답 보기';
       });
-    }
-    if (rec.chunks.length) {
-      save();
-    } else {
-      // On iOS WebKit the last dataavailable can land just after onstop — give it a moment
-      if (card) setStatus(card, '녹음을 마무리하고 있어요…', 'info');
-      setTimeout(save, 120);
-    }
+      $('.resolved-btn', item).addEventListener('click', function () {
+        delete state.recall[id];
+        saveStateNow();
+        updateStuckList();
+      });
+      var link = $('.speak-link', item);
+      if (link) link.addEventListener('click', function () { pendingFocusId = id; });
+    });
+  }
+  function updateStuckList() {
+    var ids = stuckIds();
+    var list = document.getElementById('stuckList');
+    if (list) { list.innerHTML = stuckListHtml(ids); bindStuckList(list); }
+    var c1 = document.getElementById('stuckTabCount');
+    if (c1) c1.textContent = String(ids.length);
+    var c2 = document.getElementById('heroStuckCount');
+    if (c2) c2.textContent = String(ids.length);
   }
 
   /* ---------------- speech recognition ---------------- */
   function startSTT(id, card) {
     if (!SR) {
-      setStatus(card, '이 브라우저는 음성 인식을 지원하지 않아요. 🎙 녹음으로 연습해 보세요.', 'err');
+      setStatus(card, '이 브라우저는 음성 인식을 지원하지 않아요. 다른 브라우저에서 말해 보세요.', 'err');
       return;
     }
     stopAllMedia(true);
@@ -824,10 +613,9 @@
       }
       if (live) renderResult(id, card, live);
     };
-    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; lastSrEndedAt = Date.now(); };
+    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
     rec.onend = function () {
       st.ended = true;
-      lastSrEndedAt = Date.now();
       if (activeSR === st) activeSR = null;
       card.classList.remove('listening');
       setSttBtn(card, false);
@@ -868,36 +656,6 @@
     if (!card) return;
     setStatus(card, '', '');
     renderResult(st.id, card);
-  }
-
-  /* ---------------- playback ---------------- */
-  function startPlay(id, rec, card) {
-    stopPlayer();
-    playingUrl = URL.createObjectURL(rec.blob);
-    playingId = id;
-    player.src = playingUrl;
-    setPlayBtn(card, true);
-    player.onended = function () { setPlayBtn(card, false); stopPlayer(); };
-    try {
-      var pr = player.play();
-      if (pr && pr.catch) pr.catch(function () { setPlayBtn(card, false); setStatus(card, '녹음을 재생할 수 없어요.', 'err'); });
-    } catch (e) { setPlayBtn(card, false); setStatus(card, '녹음을 재생할 수 없어요.', 'err'); }
-  }
-  function playRecording(id, card) {
-    if (playingId === id) { stopPlayer(); setPlayBtn(card, false); return; }
-    stopAllMedia(true);
-    var cached = memAudio[id];
-    if (cached && cached.blob) { startPlay(id, cached, card); return; }
-    dbGet(id).then(function (rec) {
-      if (!rec || !rec.blob) { setStatus(card, '저장된 녹음이 없어요.', 'err'); return; }
-      memAudio[id] = rec;
-      startPlay(id, rec, card);
-    });
-  }
-  function setPlayBtn(card, on) {
-    var btn = $('.play-btn', card);
-    if (!btn) return;
-    btn.textContent = on ? '⏸ 멈춤' : '▶ 재생';
   }
 
   /* ---------------- rendering: day view ---------------- */
@@ -943,10 +701,8 @@
         '<div class="compare" hidden></div>' +
       '</div>' +
       '<div class="actions">' +
-        '<button class="act rec rec-btn" type="button">🎙 녹음</button>' +
-        '<button class="act play play-btn" type="button" disabled>▶ 재생</button>' +
         '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
-        '<button class="act del del-btn" type="button" aria-label="녹음 삭제" hidden>🗑</button>' +
+        recallButtonsHtml(id) +
       '</div>' +
       '<div class="status"></div>' +
       '<div class="result" hidden></div>' +
@@ -992,28 +748,15 @@
       setStatus(card, '', '');
     });
 
-    $('.rec-btn', card).addEventListener('click', function () {
-      if (activeRec && activeRec.id === id && activeRec.recorder.state !== 'inactive') { stopActiveRecording(); return; }
-      startRecording(id, card);
-    });
-    $('.play-btn', card).addEventListener('click', function () { playRecording(id, card); });
     $('.stt-btn', card).addEventListener('click', function () {
       if (activeSR && activeSR.id === id) { stopSR(); return; }
       startSTT(id, card);
     });
-    $('.del-btn', card).addEventListener('click', function () {
-      if (!window.confirm('이 문장의 녹음을 지울까요?')) return;
-      dbDel(id).then(function () {
-        if (playingId === id) stopPlayer();
-        refreshAudioButtons(id, card);
-        setStatus(card, '녹음을 지웠어요.', '');
-      });
-    });
+    bindRecallButtons(id, card);
 
     renderAnswerText(id, card);
     var said = sayLabel(id);
     if (said) renderResult(id, card);
-    refreshAudioButtons(id, card);
   }
 
   /* ---------------- unified 대화문 card ---------------- */
@@ -1060,10 +803,8 @@
       '<div class="talk-lines">' + linesHtml + '</div>' +
       '<div class="compare" hidden></div>' +
       '<div class="actions">' +
-        '<button class="act rec rec-btn" type="button">🎙 녹음</button>' +
-        '<button class="act play play-btn" type="button" disabled>▶ 재생</button>' +
         '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
-        '<button class="act del del-btn" type="button" aria-label="녹음 삭제" hidden>🗑</button>' +
+        recallButtonsHtml(unitId) +
       '</div>' +
       '<div class="status"></div>' +
       '<div class="result" hidden></div>' +
@@ -1179,27 +920,14 @@
 
     $('.talk-all-btn', card).addEventListener('click', function () { toggleAllTalkAnswers(card); });
 
-    $('.rec-btn', card).addEventListener('click', function () {
-      if (activeRec && activeRec.id === id && activeRec.recorder.state !== 'inactive') { stopActiveRecording(); return; }
-      startRecording(id, card);
-    });
-    $('.play-btn', card).addEventListener('click', function () { playRecording(id, card); });
     $('.stt-btn', card).addEventListener('click', function () {
       if (activeSR && activeSR.id === id) { stopSR(); return; }
       startSTT(id, card);
     });
-    $('.del-btn', card).addEventListener('click', function () {
-      if (!window.confirm('이 대화문의 녹음을 지울까요?')) return;
-      dbDel(id).then(function () {
-        if (playingId === id) stopPlayer();
-        refreshAudioButtons(id, card);
-        setStatus(card, '녹음을 지웠어요.', '');
-      });
-    });
+    bindRecallButtons(id, card);
 
     var said = sayLabel(id);
     if (said) renderResult(id, card);
-    refreshAudioButtons(id, card);
   }
 
   function renderDay(dayNo) {
@@ -1255,7 +983,7 @@
       '</section>' +
       videoHtml(day) +
       secHtml + nav +
-      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. 🎙 녹음과 🎤 말해보기(음성인식)는 한 번에 하나씩 써 주세요.<br>녹음은 이 기기(브라우저 저장소)에만 저장돼요.</p>';
+      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. 🎤 말해보기로 말하면 일치율과 단어별 비교를 보여 줘요.<br>⚡ 바로 생각남 / 🤔 막힘을 눌러 두면 첫 페이지에서 막힌 문장만 모아 볼 수 있어요.</p>';
 
     // lazy-load the youtube iframe when opened
     var vd = document.getElementById('videoDetails');
@@ -1282,11 +1010,26 @@
     if (sbtn) sbtn.addEventListener('click', function () { addStudyToday(dayNo); });
     var schips = document.getElementById('dayStudyChips');
     if (schips) bindStudyChips(dayNo, schips);
+
+    if (pendingFocusId) {
+      var fid = pendingFocusId;
+      pendingFocusId = null;
+      var fcard = document.getElementById('card-' + fid);
+      if (fcard) {
+        setTimeout(function () {
+          try { fcard.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { try { fcard.scrollIntoView(); } catch (e2) {} }
+          fcard.classList.add('flash');
+          setTimeout(function () { fcard.classList.remove('flash'); }, 1800);
+        }, 120);
+      }
+    }
   }
 
   /* ---------------- rendering: home ---------------- */
   var searchQuery = '';
   var studyFilter = 'all'; // all | studied | unstudied
+  var homeTab = 'all';     // all | stuck
+  var pendingFocusId = null;
   function renderHome() {
     stopAllMedia(true);
     var top = document.getElementById('topbar');
@@ -1296,6 +1039,7 @@
     var pct = o.total ? Math.round(100 * o.done / o.total) : 0;
     var st = studyStats();
     var spct = DAYS.length ? Math.round(100 * st.days / DAYS.length) : 0;
+    var stuckCount = stuckIds().length;
     var recentHtml = '';
     if (state.lastDay) {
       var ld = DAYS[state.lastDay - 1];
@@ -1315,16 +1059,27 @@
         '<div class="bar"><i style="width:' + pct + '%"></i></div></div>' +
         '<div class="overall study-overview"><div class="overall-row"><span>📚 공부한 Day</span><span>' + st.days + ' / ' + DAYS.length + ' · 총 ' + st.total + '회</span></div>' +
         '<div class="bar study-bar"><i style="width:' + spct + '%"></i></div></div>' +
+        '<div class="overall stuck-overview"><div class="overall-row"><span>🤔 막혔던 문장</span><span><span id="heroStuckCount">' + stuckCount + '</span>개</span></div></div>' +
       '</section>' +
       recentHtml +
-      '<div class="search-wrap"><span class="ic">🔎</span><input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Day 번호 · 제목 · 문장 검색 (예: 방금, 12, 추천)" value="' + esc(searchQuery) + '" aria-label="Day 검색"></div>' +
-      '<div class="study-filter" role="group" aria-label="공부 여부로 거르기">' +
-        '<button type="button" class="fbtn' + (studyFilter === 'all' ? ' on' : '') + '" data-filter="all" aria-pressed="' + (studyFilter === 'all' ? 'true' : 'false') + '">전체</button>' +
-        '<button type="button" class="fbtn' + (studyFilter === 'studied' ? ' on' : '') + '" data-filter="studied" aria-pressed="' + (studyFilter === 'studied' ? 'true' : 'false') + '">✓ 공부함</button>' +
-        '<button type="button" class="fbtn' + (studyFilter === 'unstudied' ? ' on' : '') + '" data-filter="unstudied" aria-pressed="' + (studyFilter === 'unstudied' ? 'true' : 'false') + '">미학습</button>' +
+      '<div class="home-tabs" role="tablist" aria-label="홈 보기 전환">' +
+        '<button type="button" class="htab' + (homeTab === 'all' ? ' on' : '') + '" data-tab="all" role="tab" aria-pressed="' + (homeTab === 'all' ? 'true' : 'false') + '">📚 전체 100일</button>' +
+        '<button type="button" class="htab' + (homeTab === 'stuck' ? ' on' : '') + '" data-tab="stuck" role="tab" aria-pressed="' + (homeTab === 'stuck' ? 'true' : 'false') + '">🤔 막혔던 문장 <span class="cnt" id="stuckTabCount">' + stuckCount + '</span></button>' +
       '</div>' +
-      '<div class="search-info" id="searchInfo"></div>' +
-      '<div class="day-grid" id="dayGrid"></div>';
+      '<div id="homeAllTab"' + (homeTab === 'stuck' ? ' hidden' : '') + '>' +
+        '<div class="search-wrap"><span class="ic">🔎</span><input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Day 번호 · 제목 · 문장 검색 (예: 방금, 12, 추천)" value="' + esc(searchQuery) + '" aria-label="Day 검색"></div>' +
+        '<div class="study-filter" role="group" aria-label="공부 여부로 거르기">' +
+          '<button type="button" class="fbtn' + (studyFilter === 'all' ? ' on' : '') + '" data-filter="all" aria-pressed="' + (studyFilter === 'all' ? 'true' : 'false') + '">전체</button>' +
+          '<button type="button" class="fbtn' + (studyFilter === 'studied' ? ' on' : '') + '" data-filter="studied" aria-pressed="' + (studyFilter === 'studied' ? 'true' : 'false') + '">✓ 공부함</button>' +
+          '<button type="button" class="fbtn' + (studyFilter === 'unstudied' ? ' on' : '') + '" data-filter="unstudied" aria-pressed="' + (studyFilter === 'unstudied' ? 'true' : 'false') + '">미학습</button>' +
+        '</div>' +
+        '<div class="search-info" id="searchInfo"></div>' +
+        '<div class="day-grid" id="dayGrid"></div>' +
+      '</div>' +
+      '<div id="homeStuckTab"' + (homeTab === 'stuck' ? '' : ' hidden') + '>' +
+        '<p class="stuck-intro">Day 1~100에서 <b>🤔 막힘</b>으로 표시한 문장만 모았어요. 💡로 정답을 확인하고, 외워지면 <b>⚡ 해결됨</b>을 눌러 목록에서 빼 보세요.</p>' +
+        '<div id="stuckList"></div>' +
+      '</div>';
 
     var input = document.getElementById('searchInput');
     input.addEventListener('input', function () {
@@ -1342,7 +1097,22 @@
         updateDayList();
       });
     });
+    $all('.htab', app).forEach(function (b) {
+      b.addEventListener('click', function () {
+        homeTab = b.getAttribute('data-tab') || 'all';
+        $all('.htab', app).forEach(function (x) {
+          var on = x === b;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        var allPane = document.getElementById('homeAllTab');
+        var stuckPane = document.getElementById('homeStuckTab');
+        if (allPane) allPane.hidden = homeTab !== 'all';
+        if (stuckPane) stuckPane.hidden = homeTab !== 'stuck';
+      });
+    });
     updateDayList();
+    updateStuckList();
   }
 
   function updateDayList() {
@@ -1412,6 +1182,6 @@
   }
   window.addEventListener('hashchange', route);
   window.addEventListener('pagehide', function () { stopAllMedia(true); saveStateNow(); });
-  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopRecorder(true); stopSR(true); } });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopSR(true); } });
   route();
 })();

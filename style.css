@@ -331,3 +331,45 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
 @media (prefers-reduced-motion:reduce){
   *{animation:none !important;transition:none !important}
 }
+
+
+/* ---------- recall pills (⚡ 바로 생각남 / 🤔 막힘) ---------- */
+.act.recall{border-color:#e3dcc6;background:#fff;color:var(--navy);padding:0 11px;font-size:13px}
+.act.recall.recall-ok{border-color:#cfe6d4;background:#f3fbf5;color:#166534}
+.act.recall.recall-ok.on{background:var(--ok);border-color:var(--ok);color:#fff}
+.act.recall.recall-stuck{border-color:#f6d7a8;background:#fff8ec;color:#9a5b00}
+.act.recall.recall-stuck.on{background:#f59e0b;border-color:#f59e0b;color:#fff}
+
+/* ---------- home tabs + stuck list ---------- */
+.hero .stuck-overview{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.16)}
+.home-tabs{display:flex;gap:8px;margin-top:12px}
+.home-tabs .htab{
+  flex:1;min-height:var(--tap);border-radius:12px;border:1.5px solid #e3dcc6;background:#fff;
+  font-size:14px;font-weight:800;color:var(--navy);cursor:pointer;padding:0 8px;
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;
+}
+.home-tabs .htab:active{transform:scale(.97)}
+.home-tabs .htab.on{background:var(--navy);border-color:var(--navy);color:#fff}
+.home-tabs .htab .cnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:99px;background:#fde8c8;color:#8a4b00;font-size:12px;font-weight:800}
+.home-tabs .htab.on .cnt{background:var(--yellow);color:var(--navy)}
+.stuck-intro{margin:12px 2px 0;font-size:13px;color:var(--muted);line-height:1.5}
+.stuck-item{
+  background:var(--card);border:1px solid var(--line);border-left:5px solid #f59e0b;border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:12px;margin-top:10px;
+}
+.stuck-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.stuck-top .day-badge{
+  font-size:11px;font-weight:800;letter-spacing:.03em;color:var(--blue);background:#eaf5fb;
+  border-radius:99px;padding:3px 9px;text-decoration:none;white-space:nowrap;
+}
+.stuck-top .stuck-daytitle{font-size:12px;font-weight:700;color:var(--muted);flex:1;min-width:0}
+.stuck-top .stuck-answer-btn{margin-left:auto;min-height:38px}
+.stuck-item .ko{font-size:17px;margin-top:8px}
+.stuck-answer{margin-top:8px;background:#fffbeb;border:1px solid #f1e2ad;border-left:5px solid var(--yellow-deep);border-radius:12px;padding:8px 12px}
+.stuck-answer .answer-text{margin-top:0}
+.stuck-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.stuck-actions .act{text-decoration:none}
+.stuck-actions .speak-link{border-color:#b9dcf1;background:#f1f9fe;color:#0a5f92}
+.stuck-actions .resolved-btn{border-color:#cfe6d4;background:var(--ok-bg);color:#166534}
+.card.flash{animation:flashcard 1.8s ease}
+@keyframes flashcard{0%{box-shadow:0 0 0 0 rgba(245,158,11,.55)}35%{box-shadow:0 0 0 8px rgba(245,158,11,.28)}100%{box-shadow:var(--shadow)}}
