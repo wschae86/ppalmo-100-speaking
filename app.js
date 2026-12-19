@@ -160,7 +160,7 @@
     if (!arr.length) return '<span class="study-empty">아직 공부 기록이 없어요. 오늘 공부했다면 위 버튼을 눌러 +1 해 두세요.</span>';
     var h = '';
     for (var i = 0; i < arr.length; i++) {
-      h += '<button type="button" class="study-chip" data-idx="' + i + '" title="' + esc(arr[i]) + ' · 두 번 누르면 지워져요" aria-label="' + esc(arr[i]) + ' 공부 기록 지우기">' +
+      h += '<button type="button" class="study-chip" data-idx="' + i + '" title="' + esc(arr[i]) + ' · 누르면 지울 수 있어요" aria-label="' + esc(arr[i]) + ' 공부 기록 지우기">' +
         esc(studyDateLabel(arr[i])) + '<span class="x">×</span></button>';
     }
     return h;
@@ -168,20 +168,10 @@
   function bindStudyChips(dayNo, root) {
     $all('.study-chip', root).forEach(function (ch) {
       var idx = +ch.getAttribute('data-idx');
-      var armed = false, t = null, orig = ch.innerHTML;
       ch.addEventListener('click', function () {
-        if (!armed) {
-          armed = true;
-          ch.classList.add('armed');
-          ch.innerHTML = '지우기?';
-          t = setTimeout(function () {
-            armed = false;
-            ch.classList.remove('armed');
-            ch.innerHTML = orig;
-          }, 2600);
-          return;
-        }
-        if (t) clearTimeout(t);
+        var arr = state.studyLogs[dayNo] || [];
+        var d = arr[idx] ? studyDateLabel(arr[idx]) : '';
+        if (!window.confirm(d + ' 공부 기록을 지울까요?')) return;
         removeStudyAt(dayNo, idx);
       });
     });
