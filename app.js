@@ -17,11 +17,12 @@
           s.spoken = s.spoken || {};
           s.customEn = s.customEn || {};
           s.transcripts = s.transcripts || {};
+          s.studyLogs = s.studyLogs || {};
           return s;
         }
       }
     } catch (e) {}
-    return { spoken: {}, customEn: {}, transcripts: {}, lastDay: null };
+    return { spoken: {}, customEn: {}, transcripts: {}, studyLogs: {}, lastDay: null };
   }
   var state = loadState();
   var saveStateSoon = (function () {
@@ -84,6 +85,94 @@
       if (state.spoken[id] && state.spoken[id].n > 0) done++;
     });
     return { done: done, total: total };
+  }
+
+  /* ---------------- study logs (Day-level 공부 기록) ---------------- */
+  // state.studyLogs[dayNo] = ['2026-12-19', ...] — one entry per "+1" tap, local date
+  function todayStr() {
+    var d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function studyDateLabel(s) {
+    var p = String(s || '').split('-');
+    return p.length === 3 ? p[1] + '.' + p[2] : String(s || '');
+  }
+  function studyCount(dayNo) {
+    var a = state.studyLogs[dayNo];
+    return a ? a.length : 0;
+  }
+  function studyLast(dayNo) {
+    var a = state.studyLogs[dayNo];
+    return a && a.length ? a[a.length - 1] : '';
+  }
+  function studyStats() {
+    var days = 0, total = 0;
+    Object.keys(state.studyLogs).forEach(function (k) {
+      var n = (state.studyLogs[k] || []).length;
+      if (n > 0) { days++; total += n; }
+    });
+    return { days: days, total: total };
+  }
+  function addStudyToday(dayNo) {
+    if (!state.studyLogs[dayNo]) state.studyLogs[dayNo] = [];
+    state.studyLogs[dayNo].push(todayStr());
+    saveStateNow();
+    updateDayStudyUI(dayNo);
+    var btn = document.getElementById('dayStudyBtn');
+    if (btn) {
+      btn.classList.add('just');
+      setTimeout(function () { btn.classList.remove('just'); }, 600);
+    }
+  }
+  function removeStudyAt(dayNo, idx) {
+    var arr = state.studyLogs[dayNo];
+    if (!arr || idx < 0 || idx >= arr.length) return;
+    arr.splice(idx, 1);
+    if (!arr.length) delete state.studyLogs[dayNo];
+    saveStateNow();
+    updateDayStudyUI(dayNo);
+  }
+  function studyChipsHtml(dayNo) {
+    var arr = state.studyLogs[dayNo] || [];
+    if (!arr.length) return '<span class="study-empty">아직 공부 기록이 없어요. 오늘 공부했다면 위 버튼을 눌러 +1 해 두세요.</span>';
+    var h = '';
+    for (var i = 0; i < arr.length; i++) {
+      h += '<button type="button" class="study-chip" data-idx="' + i + '" title="' + esc(arr[i]) + ' · 두 번 누르면 지워져요" aria-label="' + esc(arr[i]) + ' 공부 기록 지우기">' +
+        esc(studyDateLabel(arr[i])) + '<span class="x">×</span></button>';
+    }
+    return h;
+  }
+  function bindStudyChips(dayNo, root) {
+    $all('.study-chip', root).forEach(function (ch) {
+      var idx = +ch.getAttribute('data-idx');
+      var armed = false, t = null, orig = ch.innerHTML;
+      ch.addEventListener('click', function () {
+        if (!armed) {
+          armed = true;
+          ch.classList.add('armed');
+          ch.innerHTML = '지우기?';
+          t = setTimeout(function () {
+            armed = false;
+            ch.classList.remove('armed');
+            ch.innerHTML = orig;
+          }, 2600);
+          return;
+        }
+        if (t) clearTimeout(t);
+        removeStudyAt(dayNo, idx);
+      });
+    });
+  }
+  function updateDayStudyUI(dayNo) {
+    var box = document.getElementById('dayStudyBox');
+    if (!box || +box.getAttribute('data-day') !== dayNo) return;
+    var cnt = document.getElementById('dayStudyCount');
+    if (cnt) cnt.textContent = studyCount(dayNo) + '회';
+    var chips = document.getElementById('dayStudyChips');
+    if (chips) {
+      chips.innerHTML = studyChipsHtml(dayNo);
+      bindStudyChips(dayNo, chips);
+    }
   }
 
   function sayLabel(n) {
@@ -786,6 +875,11 @@
         '<div class="row"><div><div class="title">' + esc(day.title) + '</div><div class="pattern">' + esc(day.pattern) + '</div></div>' +
         '<div class="prog-text" id="dayProgText" data-day="' + dayNo + '">' + c.done + ' / ' + c.total + ' 완료</div></div>' +
         '<div class="bar dark"><i id="dayProgBar" style="width:' + (c.total ? Math.round(100 * c.done / c.total) : 0) + '%"></i></div>' +
+        '<div class="study-box" id="dayStudyBox" data-day="' + dayNo + '">' +
+          '<div class="study-head"><span class="study-label">📚 공부 기록</span><b class="study-count" id="dayStudyCount">' + studyCount(dayNo) + '회</b>' +
+            '<button type="button" class="study-btn" id="dayStudyBtn">✓ 오늘 공부 완료 (+1)</button></div>' +
+          '<div class="study-chips" id="dayStudyChips">' + studyChipsHtml(dayNo) + '</div>' +
+        '</div>' +
       '</section>' +
       videoHtml(day) +
       secHtml + nav +
@@ -810,10 +904,15 @@
     }
 
     $all('.card', app).forEach(bindCard);
+    var sbtn = document.getElementById('dayStudyBtn');
+    if (sbtn) sbtn.addEventListener('click', function () { addStudyToday(dayNo); });
+    var schips = document.getElementById('dayStudyChips');
+    if (schips) bindStudyChips(dayNo, schips);
   }
 
   /* ---------------- rendering: home ---------------- */
   var searchQuery = '';
+  var studyFilter = 'all'; // all | studied | unstudied
   function renderHome() {
     stopAllMedia(true);
     var top = document.getElementById('topbar');
@@ -821,6 +920,8 @@
 
     var o = overallCounts();
     var pct = o.total ? Math.round(100 * o.done / o.total) : 0;
+    var st = studyStats();
+    var spct = DAYS.length ? Math.round(100 * st.days / DAYS.length) : 0;
     var recentHtml = '';
     if (state.lastDay) {
       var ld = DAYS[state.lastDay - 1];
@@ -838,9 +939,16 @@
         '<p class="sub">복습노트의 문장을 소리 내어 말해 보세요 · 하루 한 표현</p>' +
         '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span>' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 문장</span></div>' +
         '<div class="bar"><i style="width:' + pct + '%"></i></div></div>' +
+        '<div class="overall study-overview"><div class="overall-row"><span>📚 공부한 Day</span><span>' + st.days + ' / ' + DAYS.length + ' · 총 ' + st.total + '회</span></div>' +
+        '<div class="bar study-bar"><i style="width:' + spct + '%"></i></div></div>' +
       '</section>' +
       recentHtml +
       '<div class="search-wrap"><span class="ic">🔎</span><input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Day 번호 · 제목 · 문장 검색 (예: 방금, 12, 추천)" value="' + esc(searchQuery) + '" aria-label="Day 검색"></div>' +
+      '<div class="study-filter" role="group" aria-label="공부 여부로 거르기">' +
+        '<button type="button" class="fbtn' + (studyFilter === 'all' ? ' on' : '') + '" data-filter="all" aria-pressed="' + (studyFilter === 'all' ? 'true' : 'false') + '">전체</button>' +
+        '<button type="button" class="fbtn' + (studyFilter === 'studied' ? ' on' : '') + '" data-filter="studied" aria-pressed="' + (studyFilter === 'studied' ? 'true' : 'false') + '">✓ 공부함</button>' +
+        '<button type="button" class="fbtn' + (studyFilter === 'unstudied' ? ' on' : '') + '" data-filter="unstudied" aria-pressed="' + (studyFilter === 'unstudied' ? 'true' : 'false') + '">미학습</button>' +
+      '</div>' +
       '<div class="search-info" id="searchInfo"></div>' +
       '<div class="day-grid" id="dayGrid"></div>';
 
@@ -848,6 +956,17 @@
     input.addEventListener('input', function () {
       searchQuery = input.value;
       updateDayList();
+    });
+    $all('.fbtn', app).forEach(function (b) {
+      b.addEventListener('click', function () {
+        studyFilter = b.getAttribute('data-filter') || 'all';
+        $all('.fbtn', app).forEach(function (x) {
+          var on = x === b;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        updateDayList();
+      });
     });
     updateDayList();
   }
@@ -885,18 +1004,25 @@
         }
       }
       if (!match) return;
+      var scount = studyCount(day.day);
+      if (studyFilter === 'studied' && !scount) return;
+      if (studyFilter === 'unstudied' && scount) return;
       shown++;
       var done = c.total && c.done >= c.total;
-      html += '<a class="day-card' + (done ? ' done' : '') + '" href="#/day/' + day.day + '" data-day="' + day.day + '">' +
+      var slast = studyLast(day.day);
+      html += '<a class="day-card' + (done ? ' done' : '') + (scount ? ' studied' : '') + '" href="#/day/' + day.day + '" data-day="' + day.day + '">' +
         '<div class="no"><span>DAY ' + String(day.day).padStart(3, '0') + '</span>' + (day.video ? '<span class="vid" title="강의 영상 있음">🎬</span>' : '') + '</div>' +
         '<div class="tt">' + esc(day.title) + '</div>' +
         (snip ? '<div class="snip">' + esc(snip.length > 42 ? snip.slice(0, 42) + '…' : snip) + '</div>' : '') +
+        '<div class="st' + (scount ? '' : ' none') + '">' + (scount ? '✓ ' + scount + '회 · ' + esc(studyDateLabel(slast)) : '미학습') + '</div>' +
         '<div class="pr"><span>' + c.done + ' / ' + c.total + ' 완료</span>' + (done ? '<span>✅</span>' : '') + '</div>' +
         '<div class="bar"><i style="width:' + (c.total ? Math.round(100 * c.done / c.total) : 0) + '%"></i></div>' +
       '</a>';
     });
-    grid.innerHTML = html || '<div class="empty-state">검색과 맞는 Day가 없어요.<br>다른 단어나 Day 번호로 찾아보세요.</div>';
-    info.textContent = q ? ('검색 결과 ' + shown + '일') : ('전체 100일 · 문장을 누르면 정답을 볼 수 있어요');
+    grid.innerHTML = html || '<div class="empty-state">' + (studyFilter === 'studied' ? '아직 공부 기록이 있는 Day가 없어요.<br>Day를 열어 “✓ 오늘 공부 완료 (+1)”를 눌러 보세요.' : studyFilter === 'unstudied' ? '모든 Day에 공부 기록이 있어요! 🎉' : '검색과 맞는 Day가 없어요.<br>다른 단어나 Day 번호로 찾아보세요.') + '</div>';
+    info.textContent = q ? ('검색 결과 ' + shown + '일') :
+      (studyFilter === 'studied' ? '✓ 공부한 Day ' + shown + '일' : studyFilter === 'unstudied' ? '미학습 Day ' + shown + '일' : '전체 ' + shown + '일') +
+      ' · 문장을 누르면 정답을 볼 수 있어요';
   }
 
   /* ---------------- router ---------------- */
