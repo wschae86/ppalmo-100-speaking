@@ -223,14 +223,38 @@
   }
 
   /* ---------------- speech recognition session ---------------- */
-  var activeSR = null;    // {id, rec, finalText, interimText, lastLive, card, error, ended, finished, discard}
+  // {id, rec, finalText, interimText, lastLive, card, error, ended, finished, discard, stopping}
+  var activeSR = null;
+  // iOS Safari keeps the SpeechRecognition audio session locked until onend fires
+  // and a short beat passes. Starting the next rec.start() too soon leaves the new
+  // card stuck at “듣고 있어요…” without hearing anything.
+  var SR_COOLDOWN_MS = 300;
+  var lastSrEndedAt = 0;      // set in rec.onend
+  var pendingStartTimer = null;
+  var pendingStart = null;    // {id, card}: the card waiting for the mic to be free
 
   function stopSR(discard) {
     if (!activeSR) return;
     if (discard) activeSR.discard = true;
+    if (activeSR.stopping) return;
+    activeSR.stopping = true;
     try { if (discard && activeSR.rec.abort) activeSR.rec.abort(); else activeSR.rec.stop(); } catch (e) {}
   }
+  function cancelPendingStart() {
+    if (pendingStartTimer) {
+      clearTimeout(pendingStartTimer);
+      pendingStartTimer = null;
+    }
+    var p = pendingStart;
+    pendingStart = null;
+    if (p && p.card) {
+      p.card.classList.remove('listening');
+      setSttBtn(p.card, false);
+      setStatus(p.card, '', '');
+    }
+  }
   function stopAllMedia(discard) {
+    cancelPendingStart();
     stopSR(discard !== false);
   }
 
@@ -573,15 +597,62 @@
   }
 
   /* ---------------- speech recognition ---------------- */
+  function showMicPreparing(card) {
+    card.classList.remove('listening');
+    setSttBtn(card, true);
+    setStatus(card, '⏳ 마이크 준비 중…', 'info');
+  }
+  function schedulePendingStart() {
+    if (pendingStartTimer) {
+      clearTimeout(pendingStartTimer);
+      pendingStartTimer = null;
+    }
+    if (!pendingStart || activeSR) return;
+    var wait = Math.max(0, SR_COOLDOWN_MS - (Date.now() - lastSrEndedAt));
+    if (wait > 0) {
+      pendingStartTimer = setTimeout(function () {
+        pendingStartTimer = null;
+        schedulePendingStart();
+      }, wait);
+      return;
+    }
+    var p = pendingStart;
+    pendingStart = null;
+    beginSTT(p.id, p.card);
+  }
   function startSTT(id, card) {
     if (!SR) {
       setStatus(card, '이 브라우저는 음성 인식을 지원하지 않아요. 다른 브라우저에서 말해 보세요.', 'err');
       return;
     }
-    stopAllMedia(true);
-    var st = { id: id, rec: null, finalText: '', interimText: '', lastLive: '', card: card, error: null, ended: false, finished: false };
+    // Tapping another card's 🎤 말해보기 cancels whatever start was still waiting.
+    cancelPendingStart();
+
+    if (activeSR) {
+      // iOS Safari locks the mic until the previous SpeechRecognition's onend
+      // fires + a short cooldown. Stop the old card (saving anything it already
+      // heard), show “준비 중” on the new card, and wait for that onend.
+      var cur = activeSR;
+      var alreadySaid = (cur.finalText || cur.interimText || cur.lastLive || '').trim();
+      showMicPreparing(card);
+      pendingStart = { id: id, card: card };
+      stopSR(!alreadySaid);   // something said → stop() and save it; nothing said → abort()
+      return;
+    }
+
+    if (Date.now() - lastSrEndedAt < SR_COOLDOWN_MS) {
+      showMicPreparing(card);
+      pendingStart = { id: id, card: card };
+      schedulePendingStart();
+      return;
+    }
+
+    beginSTT(id, card);
+  }
+  function beginSTT(id, card) {
+    var st = { id: id, rec: null, finalText: '', interimText: '', lastLive: '', card: card, error: null, ended: false, finished: false, discard: false, stopping: false };
     var rec;
-    try { rec = new SR(); } catch (e) { setStatus(card, '음성 인식을 시작할 수 없어요.', 'err'); return; }
+    try { rec = new SR(); } catch (e) { setStatus(card, '음성 인식을 시작할 수 없어요.', 'err'); setSttBtn(card, false); return; }
     st.rec = rec;
     rec.lang = 'en-US';
     rec.interimResults = true;
@@ -589,11 +660,17 @@
     rec.maxAlternatives = 1;
     activeSR = st;
     rec.onstart = function () {
+      if (activeSR !== st) return;
       card.classList.add('listening');
       setSttBtn(card, true);
-      setStatus(card, '🎧 듣고 있어요… 영어로 말해 보세요.', 'info');
+      setStatus(card, '🎙 지금 영어로 말해 보세요.', 'info');
+    };
+    rec.onspeechstart = function () {
+      if (activeSR !== st) return;
+      setStatus(card, '🗣️ 소리가 들리고 있어요…', 'info');
     };
     rec.onresult = function (ev) {
+      if (st.discard) return;
       var fin = '', inter = '';
       // Rebuild from the full result list so repeated / re-sent events never duplicate words.
       for (var i = 0; i < ev.results.length; i++) {
@@ -615,33 +692,45 @@
     };
     rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
     rec.onend = function () {
+      lastSrEndedAt = Date.now();
       st.ended = true;
       if (activeSR === st) activeSR = null;
       card.classList.remove('listening');
       setSttBtn(card, false);
-      if (st.discard) { setStatus(card, '', ''); return; }
-      var said = (st.finalText || st.interimText || st.lastLive || '').trim();
-      if (said) {
-        finishRecognition(st, said);
+      if (st.discard) {
+        setStatus(card, '', '');
       } else {
-        var map = {
-          'not-allowed': '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.',
-          'service-not-allowed': '마이크 권한이 필요해요.',
-          'no-speech': '잘 안 들렸어요. 다시 말해 볼래요?',
-          'audio-capture': '마이크를 찾을 수 없어요.',
-          'network': '음성 인식 서버에 연결하지 못했어요. 잠시 후 다시 해 주세요.',
-          'aborted': '인식을 멈췄어요.'
-        };
-        setStatus(card, map[st.error] || '음성 인식에 실패했어요. 다시 시도해 주세요.', st.error === 'aborted' ? 'info' : 'err');
-        if (sayLabel(id)) {
-          renderResult(id, card);
+        var said = (st.finalText || st.interimText || st.lastLive || '').trim();
+        if (said) {
+          finishRecognition(st, said);
         } else {
-          var box = $('.result', card);
-          if (box) { box.hidden = true; box.innerHTML = ''; }
+          var map = {
+            'not-allowed': '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.',
+            'service-not-allowed': '마이크 권한이 필요해요.',
+            'no-speech': '잘 안 들렸어요. 다시 말해 볼래요?',
+            'audio-capture': '마이크를 찾을 수 없어요.',
+            'network': '음성 인식 서버에 연결하지 못했어요. 잠시 후 다시 해 주세요.',
+            'aborted': '인식을 멈췄어요.'
+          };
+          setStatus(card, map[st.error] || '음성 인식에 실패했어요. 다시 시도해 주세요.', st.error === 'aborted' ? 'info' : 'err');
+          if (sayLabel(id)) {
+            renderResult(id, card);
+          } else {
+            var box = $('.result', card);
+            if (box) { box.hidden = true; box.innerHTML = ''; }
+          }
         }
       }
+      // Let the next card's waiting start through after the cooldown.
+      schedulePendingStart();
     };
-    try { rec.start(); } catch (e) { activeSR = null; setStatus(card, '음성 인식을 시작할 수 없어요. 다시 시도해 주세요.', 'err'); }
+    try { rec.start(); } catch (e) {
+      activeSR = null;
+      lastSrEndedAt = Date.now();
+      setSttBtn(card, false);
+      setStatus(card, '음성 인식을 시작할 수 없어요. 다시 시도해 주세요.', 'err');
+      schedulePendingStart();
+    }
   }
   function finishRecognition(st, said) {
     said = String(said || '').replace(/\s+/g, ' ').trim();
@@ -749,7 +838,8 @@
     });
 
     $('.stt-btn', card).addEventListener('click', function () {
-      if (activeSR && activeSR.id === id) { stopSR(); return; }
+      if (pendingStart && pendingStart.id === id) { cancelPendingStart(); return; }
+      if (activeSR && activeSR.id === id) { cancelPendingStart(); stopSR(); return; }
       startSTT(id, card);
     });
     bindRecallButtons(id, card);
@@ -921,7 +1011,8 @@
     $('.talk-all-btn', card).addEventListener('click', function () { toggleAllTalkAnswers(card); });
 
     $('.stt-btn', card).addEventListener('click', function () {
-      if (activeSR && activeSR.id === id) { stopSR(); return; }
+      if (pendingStart && pendingStart.id === id) { cancelPendingStart(); return; }
+      if (activeSR && activeSR.id === id) { cancelPendingStart(); stopSR(); return; }
       startSTT(id, card);
     });
     bindRecallButtons(id, card);
@@ -1182,6 +1273,6 @@
   }
   window.addEventListener('hashchange', route);
   window.addEventListener('pagehide', function () { stopAllMedia(true); saveStateNow(); });
-  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopSR(true); } });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopAllMedia(true); } });
   route();
 })();
