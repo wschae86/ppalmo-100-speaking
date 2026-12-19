@@ -5,7 +5,24 @@
   var DATA = window.PPALMO_DATA;
   var DAYS = DATA.days;
   var LS_KEY = 'ppalmo100.state.v1';
-  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  // Day 1 강의(JTjMto4y_9Y) 타임스탬프(초). 유튜브 공식 챕터와 자동 자막의
+  // 각 문장 시작 지점을 대조해 카드별로 연결했다.
+  var LECTURE_TIMESTAMPS = {
+    1: {
+      '1-talk': 9,
+      '1-1-0-0': 70,
+      '1-1-0-1': 96,
+      '1-1-0-2': 127,
+      '1-1-0-3': 142,
+      '1-1-0-4': 152,
+      '1-1-0-5': 183,
+      '1-2-0-0': 225,
+      '1-2-0-1': 262,
+      '1-2-0-2': 304,
+      '1-2-0-3': 377
+    }
+  };
 
   /* ---------------- state ---------------- */
   function loadState() {
@@ -16,14 +33,13 @@
         if (s && typeof s === 'object') {
           s.spoken = s.spoken || {};
           s.customEn = s.customEn || {};
-          s.transcripts = s.transcripts || {};
           s.studyLogs = s.studyLogs || {};
           s.recall = s.recall || {};
           return s;
         }
       }
     } catch (e) {}
-    return { spoken: {}, customEn: {}, transcripts: {}, studyLogs: {}, recall: {}, lastDay: null };
+    return { spoken: {}, customEn: {}, studyLogs: {}, recall: {}, lastDay: null };
   }
   var state = loadState();
   var saveStateSoon = (function () {
@@ -47,6 +63,32 @@
   }
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  function fmtTime(sec) {
+    var s = Math.max(0, parseInt(sec, 10) || 0);
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+  function lectureSec(id) {
+    var dayNo = isTalkUnit(id) ? parseInt(id, 10) : (ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10));
+    var map = LECTURE_TIMESTAMPS[dayNo];
+    return map && typeof map[id] === 'number' ? map[id] : null;
+  }
+  function speakText(text, btn) {
+    text = String(text || '').trim();
+    if (!text || !('speechSynthesis' in window) || typeof window.SpeechSynthesisUtterance === 'undefined') return;
+    var synth = window.speechSynthesis;
+    try { synth.cancel(); } catch (e) {}
+    var utter = new window.SpeechSynthesisUtterance(text);
+    utter.lang = 'en-US';
+    utter.rate = 0.95;
+    var voices = synth.getVoices ? synth.getVoices() : [];
+    var voice = voices.filter(function (v) { return /^en[-_]US/i.test(v.lang || ''); })[0] ||
+      voices.filter(function (v) { return /^en/i.test(v.lang || ''); })[0];
+    if (voice) utter.voice = voice;
+    if (btn) btn.classList.add('speaking');
+    utter.onend = utter.onerror = function () { if (btn) btn.classList.remove('speaking'); };
+    synth.speak(utter);
+  }
 
   var ITEM_MAP = {};
   DAYS.forEach(function (day) {
@@ -189,10 +231,6 @@
     }
   }
 
-  function sayLabel(n) {
-    var s = state.transcripts[n];
-    return s && s.said ? s.said : '';
-  }
   function getLineTarget(lineId) {
     var c = state.customEn[lineId];
     if (c && c.trim()) return { text: c.trim(), custom: true };
@@ -222,55 +260,7 @@
     return getLineTarget(id);
   }
 
-  /* ---------------- speech recognition session ---------------- */
-  // {id, rec, finalText, interimText, lastLive, card, error, ended, finished, discard, stopping}
-  var activeSR = null;
-  // iOS Safari keeps the SpeechRecognition audio session locked until onend fires
-  // and a short beat passes. Starting the next rec.start() too soon leaves the new
-  // card stuck at “듣고 있어요…” without hearing anything.
-  var SR_COOLDOWN_MS = 300;
-  var lastSrEndedAt = 0;      // set in rec.onend
-  var pendingStartTimer = null;
-  var pendingStart = null;    // {id, card}: the card waiting for the mic to be free
-
-  function stopSR(discard) {
-    if (!activeSR) return;
-    if (discard) activeSR.discard = true;
-    if (activeSR.stopping) return;
-    activeSR.stopping = true;
-    try { if (discard && activeSR.rec.abort) activeSR.rec.abort(); else activeSR.rec.stop(); } catch (e) {}
-  }
-  function cancelPendingStart() {
-    if (pendingStartTimer) {
-      clearTimeout(pendingStartTimer);
-      pendingStartTimer = null;
-    }
-    var p = pendingStart;
-    pendingStart = null;
-    if (p && p.card) {
-      p.card.classList.remove('listening');
-      setSttBtn(p.card, false);
-      setStatus(p.card, '', '');
-    }
-  }
-  function stopAllMedia(discard) {
-    cancelPendingStart();
-    stopSR(discard !== false);
-  }
-
   /* ---------------- cards UI ---------------- */
-  function setStatus(card, text, cls) {
-    var el = $('.status', card);
-    if (!el) return;
-    el.textContent = text || '';
-    el.className = 'status' + (cls ? ' ' + cls : '');
-  }
-  function fmtDur(ms) {
-    var s = Math.max(0, Math.round(ms / 1000));
-    var m = Math.floor(s / 60);
-    return m + ':' + String(s % 60).padStart(2, '0');
-  }
-
   function updateSpokenUI(id, card) {
     var sp = state.spoken[id];
     var flag = $('.spoken-flag', card);
@@ -288,18 +278,16 @@
     }
   }
 
-  function markSpoken(id, opts) {
-    opts = opts || {};
+  function markSpoken(id) {
     var prev = state.spoken[id] || {};
     state.spoken[id] = {
       n: (prev.n || 0) + 1,
-      last: Date.now(),
-      transcript: opts.transcript !== undefined ? opts.transcript : prev.transcript
+      last: Date.now()
     };
-    saveStateSoon();
+    saveStateNow();
     var card = document.getElementById('card-' + id);
     if (card) updateSpokenUI(id, card);
-    var dayNo = ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10);
+    var dayNo = isTalkUnit(id) ? parseInt(id, 10) : (ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10));
     if (dayNo) updateDayProgressUI(dayNo);
   }
 
@@ -318,11 +306,12 @@
     var tagEl = $('.answer-tag', card);
     var noteEl = $('.answer-note', card);
     var resetBtn = $('.reset-btn', card);
+    var speakBtn = $('.speak-answer-btn', card);
     if (t) {
       textEl.textContent = t.text;
       textEl.classList.remove('empty');
       tagEl.textContent = t.custom ? '내 정답 문장' : '책 정답';
-      noteEl.textContent = t.custom ? '직접 적은 문장으로 비교해요' : '';
+      noteEl.textContent = t.custom ? '직접 적은 문장이에요' : '';
       resetBtn.hidden = !t.custom;
       resetBtn.style.display = t.custom ? '' : 'none';
     } else {
@@ -332,6 +321,10 @@
       noteEl.textContent = '';
       resetBtn.hidden = true;
       resetBtn.style.display = 'none';
+    }
+    if (speakBtn) {
+      speakBtn.hidden = !t;
+      speakBtn.style.display = t ? '' : 'none';
     }
   }
 
@@ -343,155 +336,7 @@
     btn.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
     btn.textContent = '💡';
     answer.hidden = !on;
-    var compare = $('.compare', card);
-    if (on) {
-      renderCompare(id, card);
-    } else if (compare) {
-      compare.hidden = true;
-      compare.innerHTML = '';
-    }
-    var result = $('.result', card);
-    if (result && !result.hidden) renderResult(id, card);
-  }
-
-  /* ---------------- comparison ---------------- */
-  var CONTRACT = {
-    "i'm": 'i am', "i've": 'i have', "i'll": 'i will', "i'd": 'i would',
-    "you're": 'you are', "you've": 'you have', "you'll": 'you will', "you'd": 'you would',
-    "we're": 'we are', "we've": 'we have', "we'll": 'we will', "we'd": 'we would',
-    "they're": 'they are', "they've": 'they have', "they'll": 'they will', "they'd": 'they would',
-    "he's": 'he is', "she's": 'she is', "it's": 'it is', "that's": 'that is',
-    "what's": 'what is', "who's": 'who is', "there's": 'there is', "here's": 'here is',
-    "let's": 'let us', "don't": 'do not', "doesn't": 'does not', "didn't": 'did not',
-    "isn't": 'is not', "aren't": 'are not', "wasn't": 'was not', "weren't": 'were not',
-    "won't": 'will not', "can't": 'cannot', "couldn't": 'could not', "shouldn't": 'should not',
-    "wouldn't": 'would not', "haven't": 'have not', "hasn't": 'has not', "hadn't": 'had not',
-    "mustn't": 'must not', "ain't": 'is not', "gonna": 'going to', "wanna": 'want to',
-    "gotta": 'got to', "it'll": 'it will', "that'll": 'that will', "she'll": 'she will',
-    "he'll": 'he will', "this'll": 'this will'
-  };
-  function normalizeWords(text) {
-    var t = String(text || '').toLowerCase().replace(/[’`]/g, "'");
-    t = t.replace(/[.,!?;:"“”()\[\]\-–—…~]/g, ' ');
-    var out = [];
-    t.split(/\s+/).forEach(function (w) {
-      if (!w) return;
-      w = w.replace(/^'+|'+$/g, '');
-      if (!w) return;
-      if (CONTRACT[w]) out.push.apply(out, CONTRACT[w].split(' '));
-      else out.push(w);
-    });
-    return out;
-  }
-  function alignWords(target, said) {
-    var n = target.length, m = said.length;
-    var i, j;
-    var dp = [];
-    for (i = 0; i <= n; i++) dp.push(new Array(m + 1).fill(0));
-    for (i = n - 1; i >= 0; i--) {
-      for (j = m - 1; j >= 0; j--) {
-        dp[i][j] = target[i] === said[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
-    i = 0; j = 0;
-    var ops = [];
-    while (i < n && j < m) {
-      if (target[i] === said[j]) { ops.push({ t: 'ok', w: target[i] }); i++; j++; }
-      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ t: 'miss', w: target[i] }); i++; }
-      else { ops.push({ t: 'extra', w: said[j] }); j++; }
-    }
-    while (i < n) { ops.push({ t: 'miss', w: target[i] }); i++; }
-    while (j < m) { ops.push({ t: 'extra', w: said[j] }); j++; }
-    var merged = [];
-    for (var k = 0; k < ops.length; k++) {
-      var o = ops[k];
-      if (o.t === 'miss' && ops[k + 1] && ops[k + 1].t === 'extra') {
-        merged.push({ t: 'diff', w: o.w, said: ops[k + 1].w });
-        k++;
-      } else merged.push(o);
-    }
-    return merged;
-  }
-  function computeMatch(targetText, saidText) {
-    var tw = normalizeWords(targetText), sw = normalizeWords(saidText);
-    if (!tw.length) return null;
-    var ops = alignWords(tw, sw);
-    var ok = 0;
-    ops.forEach(function (o) { if (o.t === 'ok') ok++; });
-    return { ops: ops, ok: ok, total: tw.length, score: ok / tw.length };
-  }
-
-  function renderCompare(id, card, saidText) {
-    var box = $('.compare', card);
-    if (!box) return;
-    var target = getTarget(id);
-    var said = saidText !== undefined ? String(saidText || '').trim() : sayLabel(id);
-    if (!target || !said) { box.hidden = true; box.innerHTML = ''; return; }
-    var res = computeMatch(target.text, said);
-    if (!res) { box.hidden = true; return; }
-    var pct = Math.round(res.score * 100);
-    var cls = res.score >= 0.9 ? 'hi' : res.score >= 0.6 ? 'mid' : 'lo';
-    var msg = res.score >= 0.9 ? '완벽에 가까워요!' : res.score >= 0.7 ? '좋아요!' : res.score >= 0.4 ? '조금만 더 해볼까요?' : '다시 한번 해볼까요?';
-    var chips = res.ops.filter(function (o) { return o.t !== 'extra'; }).map(function (o) {
-      if (o.t === 'ok') return '<span class="chip ok">' + esc(o.w) + '</span>';
-      if (o.t === 'diff') return '<span class="chip diff">' + esc(o.w) + ' <small>→ ' + esc(o.said) + '</small></span>';
-      return '<span class="chip miss">' + esc(o.w) + ' <small>(빠짐)</small></span>';
-    }).join('');
-    box.innerHTML = '<div class="score-line">일치율 <span class="' + cls + '">' + pct + '%</span> · ' + res.ok + '/' + res.total + ' 단어 일치 <span class="' + cls + '">' + msg + '</span></div>' +
-      '<div class="chips">' + chips + '</div>';
-    box.hidden = false;
-  }
-
-  function gradeWord(targetText, saidText) {
-    var res = computeMatch(targetText, saidText);
-    if (!res) return '';
-    var pct = Math.round(res.score * 100);
-    var msg = res.score >= 0.9 ? '아주 좋아요!' : res.score >= 0.7 ? '좋아요!' : res.score >= 0.4 ? '조금만 더!' : '다시 한번 해볼까요?';
-    return '일치율 ' + pct + '% (' + res.ok + '/' + res.total + ' 단어) · ' + msg;
-  }
-
-  /* ---------------- result block ---------------- */
-  function isAnswerRevealed(card) {
-    if (card.classList.contains('talk-card')) return allTalkRevealed(card);
-    var answer = $('.answer', card);
-    return !!answer && !answer.hidden;
-  }
-  function renderResult(id, card, liveText) {
-    var box = $('.result', card);
-    if (!box) return;
-    var said = String((liveText !== undefined ? liveText : sayLabel(id)) || '').trim();
-    if (!said) { box.hidden = true; box.innerHTML = ''; return; }
-    var target = getTarget(id);
-    var revealed = isAnswerRevealed(card);
-    var html = '<div class="said-label">내가 말한 것</div><div class="said">' + esc(said) + '</div>';
-    if (target) {
-      // Always show the numeric score right away (numbers only, no answer words).
-      var res = computeMatch(target.text, said);
-      if (res) {
-        var pct = Math.round(res.score * 100);
-        html += '<div class="hint" style="color:#0a5f92;font-weight:700">일치율 ' + pct + '% · ' + res.ok + '/' + res.total + ' 단어 일치</div>';
-      }
-      if (!revealed) {
-        html += '<div class="hint">💡 버튼을 눌러 정답을 열면 단어별 비교가 나와요.</div>';
-      }
-    } else if (liveText === undefined) {
-      html += '<div class="hint">✏️ 정답 문장을 직접 적어 두면 말한 문장과 비교해 줄게요.</div>';
-    }
-    box.innerHTML = html;
-    box.hidden = false;
-    var compare = $('.compare', card);
-    if (compare) {
-      if (revealed && target) renderCompare(id, card, said);
-      else { compare.hidden = true; compare.innerHTML = ''; }
-    }
-  }
-
-  /* ---------------- speech recognition controls ---------------- */
-  function setSttBtn(card, on) {
-    var btn = $('.stt-btn', card);
-    if (!btn) return;
-    btn.classList.toggle('on', !!on);
-    btn.textContent = on ? '⏹ 인식 중지' : '🎤 말해보기';
+    if (on) renderAnswerText(id, card);
   }
 
   /* ---------------- recall (⚡ 바로 생각남 / 🤔 막힘) ---------------- */
@@ -555,13 +400,16 @@
         '<div class="stuck-top">' +
           '<a class="day-badge" href="#/day/' + dayNo + '">DAY ' + String(dayNo).padStart(3, '0') + '</a>' +
           '<span class="stuck-daytitle">' + esc(day ? day.title : '') + (isTalkUnit(id) ? ' · 💬 대화문' : '') + '</span>' +
-          '<button class="mini-btn stuck-answer-btn" type="button" aria-pressed="false">💡 정답 보기</button>' +
         '</div>' +
         '<p class="ko">' + esc(ko) + '</p>' +
-        '<div class="stuck-answer" hidden>' + (t ? '<div class="answer-text">' + esc(t.text) + '</div>' : '<div class="answer-text empty">아직 정답 문장이 없어요. Day에서 ✏️로 직접 적어 보세요.</div>') + '</div>' +
+        '<div class="stuck-answer" hidden>' +
+          (t ? '<div class="answer-text">' + esc(t.text) + '</div><button class="mini-btn stuck-speak-btn" type="button">🔊 듣기</button>' : '<div class="answer-text empty">아직 정답 문장이 없어요. Day에서 ✏️로 직접 적어 보세요.</div>') +
+        '</div>' +
         '<div class="stuck-actions">' +
-          '<a class="act speak-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">🎤 말해보기</a>' +
+          '<a class="act day-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">👉 해당 Day로</a>' +
+          '<button class="act spoken-btn stuck-spoken-btn" type="button">✅ 말함 (+1)</button>' +
           '<button class="act resolved-btn" type="button">⚡ 해결됨</button>' +
+          '<button class="act stuck-answer-btn" type="button" aria-pressed="false">💡 정답 보기</button>' +
         '</div>' +
       '</article>';
     }).join('');
@@ -577,12 +425,25 @@
         ab.setAttribute('aria-pressed', on ? 'true' : 'false');
         ab.textContent = on ? '💡 정답 숨기기' : '💡 정답 보기';
       });
+      var sb = $('.stuck-speak-btn', item);
+      if (sb) sb.addEventListener('click', function () {
+        var t = getTarget(id);
+        if (t) speakText(t.text, sb);
+      });
+      var spb = $('.stuck-spoken-btn', item);
+      spb.addEventListener('click', function () {
+        markSpoken(id);
+        spb.classList.remove('just');
+        void spb.offsetWidth;
+        spb.classList.add('just');
+        setTimeout(function () { spb.classList.remove('just'); }, 650);
+      });
       $('.resolved-btn', item).addEventListener('click', function () {
         delete state.recall[id];
         saveStateNow();
         updateStuckList();
       });
-      var link = $('.speak-link', item);
+      var link = $('.day-link', item);
       if (link) link.addEventListener('click', function () { pendingFocusId = id; });
     });
   }
@@ -596,172 +457,83 @@
     if (c2) c2.textContent = String(ids.length);
   }
 
-  /* ---------------- speech recognition ---------------- */
-  function showMicPreparing(card) {
-    card.classList.remove('listening');
-    setSttBtn(card, true);
-    setStatus(card, '⏳ 마이크 준비 중…', 'info');
-  }
-  function schedulePendingStart() {
-    if (pendingStartTimer) {
-      clearTimeout(pendingStartTimer);
-      pendingStartTimer = null;
-    }
-    if (!pendingStart || activeSR) return;
-    var wait = Math.max(0, SR_COOLDOWN_MS - (Date.now() - lastSrEndedAt));
-    if (wait > 0) {
-      pendingStartTimer = setTimeout(function () {
-        pendingStartTimer = null;
-        schedulePendingStart();
-      }, wait);
-      return;
-    }
-    var p = pendingStart;
-    pendingStart = null;
-    beginSTT(p.id, p.card);
-  }
-  function startSTT(id, card) {
-    if (!SR) {
-      setStatus(card, '이 브라우저는 음성 인식을 지원하지 않아요. 다른 브라우저에서 말해 보세요.', 'err');
-      return;
-    }
-    // Tapping another card's 🎤 말해보기 cancels whatever start was still waiting.
-    cancelPendingStart();
-
-    if (activeSR) {
-      // iOS Safari locks the mic until the previous SpeechRecognition's onend
-      // fires + a short cooldown. Stop the old card (saving anything it already
-      // heard), show “준비 중” on the new card, and wait for that onend.
-      var cur = activeSR;
-      var alreadySaid = (cur.finalText || cur.interimText || cur.lastLive || '').trim();
-      showMicPreparing(card);
-      pendingStart = { id: id, card: card };
-      stopSR(!alreadySaid);   // something said → stop() and save it; nothing said → abort()
-      return;
-    }
-
-    if (Date.now() - lastSrEndedAt < SR_COOLDOWN_MS) {
-      showMicPreparing(card);
-      pendingStart = { id: id, card: card };
-      schedulePendingStart();
-      return;
-    }
-
-    beginSTT(id, card);
-  }
-  function beginSTT(id, card) {
-    var st = { id: id, rec: null, finalText: '', interimText: '', lastLive: '', card: card, error: null, ended: false, finished: false, discard: false, stopping: false };
-    var rec;
-    try { rec = new SR(); } catch (e) { setStatus(card, '음성 인식을 시작할 수 없어요.', 'err'); setSttBtn(card, false); return; }
-    st.rec = rec;
-    rec.lang = 'en-US';
-    rec.interimResults = true;
-    rec.continuous = false;
-    rec.maxAlternatives = 1;
-    activeSR = st;
-    rec.onstart = function () {
-      if (activeSR !== st) return;
-      card.classList.add('listening');
-      setSttBtn(card, true);
-      setStatus(card, '🎙 지금 영어로 말해 보세요.', 'info');
-    };
-    rec.onspeechstart = function () {
-      if (activeSR !== st) return;
-      setStatus(card, '🗣️ 소리가 들리고 있어요…', 'info');
-    };
-    rec.onresult = function (ev) {
-      if (st.discard) return;
-      var fin = '', inter = '';
-      // Rebuild from the full result list so repeated / re-sent events never duplicate words.
-      for (var i = 0; i < ev.results.length; i++) {
-        var r = ev.results[i];
-        if (r.isFinal) fin += r[0].transcript + ' ';
-        else inter += r[0].transcript + ' ';
-      }
-      st.finalText = fin.trim();
-      st.interimText = inter.trim();
-      var live = (st.finalText + ' ' + st.interimText).trim();
-      if (live) st.lastLive = live;
-      if (st.ended) {
-        // iOS Safari can deliver the last result after onend (especially when
-        // the user taps 인식 중지) — save it and render the score now.
-        if (live) finishRecognition(st, live);
-        return;
-      }
-      if (live) renderResult(id, card, live);
-    };
-    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
-    rec.onend = function () {
-      lastSrEndedAt = Date.now();
-      st.ended = true;
-      if (activeSR === st) activeSR = null;
-      card.classList.remove('listening');
-      setSttBtn(card, false);
-      if (st.discard) {
-        setStatus(card, '', '');
-      } else {
-        var said = (st.finalText || st.interimText || st.lastLive || '').trim();
-        if (said) {
-          finishRecognition(st, said);
-        } else {
-          var map = {
-            'not-allowed': '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.',
-            'service-not-allowed': '마이크 권한이 필요해요.',
-            'no-speech': '잘 안 들렸어요. 다시 말해 볼래요?',
-            'audio-capture': '마이크를 찾을 수 없어요.',
-            'network': '음성 인식 서버에 연결하지 못했어요. 잠시 후 다시 해 주세요.',
-            'aborted': '인식을 멈췄어요.'
-          };
-          setStatus(card, map[st.error] || '음성 인식에 실패했어요. 다시 시도해 주세요.', st.error === 'aborted' ? 'info' : 'err');
-          if (sayLabel(id)) {
-            renderResult(id, card);
-          } else {
-            var box = $('.result', card);
-            if (box) { box.hidden = true; box.innerHTML = ''; }
-          }
-        }
-      }
-      // Let the next card's waiting start through after the cooldown.
-      schedulePendingStart();
-    };
-    try { rec.start(); } catch (e) {
-      activeSR = null;
-      lastSrEndedAt = Date.now();
-      setSttBtn(card, false);
-      setStatus(card, '음성 인식을 시작할 수 없어요. 다시 시도해 주세요.', 'err');
-      schedulePendingStart();
-    }
-  }
-  function finishRecognition(st, said) {
-    said = String(said || '').replace(/\s+/g, ' ').trim();
-    if (!said) return;
-    state.transcripts[st.id] = { said: said, at: Date.now() };
-    saveStateSoon();
-    if (!st.finished) {
-      st.finished = true;
-      markSpoken(st.id, { type: 'stt', transcript: said });
-    }
-    var card = st.card || document.getElementById('card-' + st.id);
-    if (!card) return;
-    setStatus(card, '', '');
-    renderResult(st.id, card);
-  }
-
   /* ---------------- rendering: day view ---------------- */
   function videoHtml(day) {
     if (day.video) {
-      var embed = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(day.video) + '?rel=0';
       var watch = 'https://www.youtube.com/watch?v=' + encodeURIComponent(day.video);
-      return '<div class="video-box"><details id="videoDetails" data-src="' + esc(embed) + '">' +
+      return '<div class="video-box"><details id="videoDetails" data-video="' + esc(day.video) + '" data-watch="' + esc(watch) + '">' +
         '<summary>🎬 오늘의 강의 영상 보기 <span class="chev">▶</span></summary>' +
         '<div class="ratio" id="videoRatio"></div>' +
-        '<div class="video-links"><a href="' + esc(watch) + '" target="_blank" rel="noopener">YouTube에서 열기 ↗</a></div>' +
+        '<div class="video-links"><a href="' + esc(watch) + '" target="_blank" rel="noopener">YouTube에서 열기 ↗</a>' +
+        '<a id="videoStartLink" href="#" target="_blank" rel="noopener" hidden></a></div>' +
         '</details></div>';
     }
     var q = '빨모쌤의 영어회화 기초표현 100 Day ' + String(day.day).padStart(3, '0');
     var url = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q);
     return '<div class="video-box"><a class="yt-search-btn" href="' + url + '" target="_blank" rel="noopener">' +
       '<span class="red">▶</span><span>YouTube에서 Day ' + String(day.day).padStart(3, '0') + ' 영상 찾기<small>아직 영상이 등록되지 않았다면 유튜브 검색으로 찾아보세요</small></span></a></div>';
+  }
+
+  function loadLectureFrame(sec) {
+    var vd = document.getElementById('videoDetails');
+    var ratio = document.getElementById('videoRatio');
+    if (!vd || !ratio) return;
+    var video = vd.getAttribute('data-video');
+    if (!video) return;
+    var frame = ratio.querySelector('iframe');
+    if (!frame) {
+      frame = document.createElement('iframe');
+      frame.title = '강의 영상';
+      frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
+      frame.allowFullscreen = true;
+      frame.referrerPolicy = 'strict-origin-when-cross-origin';
+      ratio.appendChild(frame);
+    }
+    var src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(video) + '?rel=0';
+    if (sec !== null && sec !== undefined && sec !== '') src += '&start=' + encodeURIComponent(sec) + '&autoplay=1';
+    frame.src = src;
+    vd.dataset.loaded = '1';
+  }
+
+  function openLecture(sec) {
+    var vd = document.getElementById('videoDetails');
+    if (!vd) return;
+    sec = parseInt(sec, 10) || 0;
+    var watch = vd.getAttribute('data-watch');
+    var startLink = document.getElementById('videoStartLink');
+    if (startLink) {
+      startLink.href = watch + '&t=' + sec + 's';
+      startLink.textContent = 'YouTube에서 ' + fmtTime(sec) + '부터 열기 ↗';
+      startLink.hidden = false;
+    }
+    vd.open = true;
+    loadLectureFrame(sec);
+    setTimeout(function () {
+      var y = vd.getBoundingClientRect().top + (window.pageYOffset || document.documentElement.scrollTop || 0) - 76;
+      try { window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' }); }
+      catch (e) { window.scrollTo(0, Math.max(0, y)); }
+    }, 50);
+  }
+
+  function lectureButtonHtml(id) {
+    var sec = lectureSec(id);
+    if (sec === null) return '';
+    return '<button class="act lecture-btn" type="button" data-sec="' + sec + '" aria-label="강의 ' + fmtTime(sec) + '부터 보기">▶ 강의 (' + fmtTime(sec) + ')</button>';
+  }
+
+  function bindSpokenAndLecture(card, id) {
+    var sb = $('.spoken-btn', card);
+    if (sb) sb.addEventListener('click', function () {
+      markSpoken(id);
+      sb.classList.remove('just');
+      void sb.offsetWidth;
+      sb.classList.add('just');
+      setTimeout(function () { sb.classList.remove('just'); }, 650);
+    });
+    var lb = $('.lecture-btn', card);
+    if (lb) lb.addEventListener('click', function () {
+      openLecture(lb.getAttribute('data-sec'));
+    });
   }
 
   function cardHtml(info) {
@@ -780,6 +552,7 @@
         '<div class="answer-head"><span class="answer-tag">English</span><span class="answer-note"></span></div>' +
         '<div class="answer-text"></div>' +
         '<div class="answer-actions">' +
+          '<button class="mini-btn speak-answer-btn" type="button" aria-label="영어 정답 듣기" hidden>🔊 듣기</button>' +
           '<button class="mini-btn edit-btn" type="button" aria-label="정답 문장 적기">✏️ 정답 문장 적기</button>' +
           '<button class="mini-btn reset-btn" type="button" hidden>기본값으로</button>' +
         '</div>' +
@@ -787,14 +560,12 @@
           '<textarea rows="2" placeholder="영어 정답 문장을 적어 보세요 (저장하면 이 기기에 남아요)"></textarea>' +
           '<div class="edit-btns"><button class="save-en" type="button">저장</button><button class="cancel-en" type="button">취소</button></div>' +
         '</div>' +
-        '<div class="compare" hidden></div>' +
       '</div>' +
       '<div class="actions">' +
-        '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
+        '<button class="act spoken-btn" type="button">✅ 말함 (+1)</button>' +
         recallButtonsHtml(id) +
+        lectureButtonHtml(id) +
       '</div>' +
-      '<div class="status"></div>' +
-      '<div class="result" hidden></div>' +
       (sp && sp.n > 0 ? '<span class="spoken-flag">✅ 말해봄' + (sp.n > 1 ? ' ×' + sp.n : '') + '</span>' : '') +
     '</article>';
   }
@@ -821,32 +592,24 @@
     $('.save-en', card).addEventListener('click', function () {
       var v = textarea.value.replace(/\s+/g, ' ').trim();
       if (v) state.customEn[id] = v; else delete state.customEn[id];
-      saveStateSoon();
+      saveStateNow();
       editArea.hidden = true;
       renderAnswerText(id, card);
-      renderCompare(id, card);
-      renderResult(id, card);
-      setStatus(card, v ? '정답 문장을 저장했어요.' : '', v ? 'info' : '');
     });
     $('.reset-btn', card).addEventListener('click', function () {
       delete state.customEn[id];
-      saveStateSoon();
+      saveStateNow();
       renderAnswerText(id, card);
-      renderCompare(id, card);
-      renderResult(id, card);
-      setStatus(card, '', '');
+    });
+    var spb = $('.speak-answer-btn', card);
+    if (spb) spb.addEventListener('click', function () {
+      var t = getTarget(id);
+      if (t) speakText(t.text, spb);
     });
 
-    $('.stt-btn', card).addEventListener('click', function () {
-      if (pendingStart && pendingStart.id === id) { cancelPendingStart(); return; }
-      if (activeSR && activeSR.id === id) { cancelPendingStart(); stopSR(); return; }
-      startSTT(id, card);
-    });
     bindRecallButtons(id, card);
-
+    bindSpokenAndLecture(card, id);
     renderAnswerText(id, card);
-    var said = sayLabel(id);
-    if (said) renderResult(id, card);
   }
 
   /* ---------------- unified 대화문 card ---------------- */
@@ -874,6 +637,7 @@
             '<div class="answer-head"><span class="answer-tag">English</span><span class="answer-note"></span></div>' +
             '<div class="answer-text"></div>' +
             '<div class="answer-actions">' +
+              '<button class="mini-btn speak-answer-btn" type="button" aria-label="영어 정답 듣기" hidden>🔊 듣기</button>' +
               '<button class="mini-btn edit-btn" type="button" aria-label="정답 문장 적기">✏️ 정답 문장 적기</button>' +
               '<button class="mini-btn reset-btn" type="button" hidden>기본값으로</button>' +
             '</div>' +
@@ -891,13 +655,11 @@
         '<button type="button" class="mini-btn talk-all-btn" aria-pressed="false">전체 정답 보기</button>' +
       '</div>' +
       '<div class="talk-lines">' + linesHtml + '</div>' +
-      '<div class="compare" hidden></div>' +
       '<div class="actions">' +
-        '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
+        '<button class="act spoken-btn" type="button">✅ 말함 (+1)</button>' +
         recallButtonsHtml(unitId) +
+        lectureButtonHtml(unitId) +
       '</div>' +
-      '<div class="status"></div>' +
-      '<div class="result" hidden></div>' +
       (totalN > 0 ? '<span class="spoken-flag">✅ 말해봄' + (totalN > 1 ? ' ×' + totalN : '') + '</span>' : '') +
     '</article>';
   }
@@ -908,12 +670,13 @@
     var tagEl = $('.answer-tag', lineEl);
     var noteEl = $('.answer-note', lineEl);
     var resetBtn = $('.reset-btn', lineEl);
+    var speakBtn = $('.speak-answer-btn', lineEl);
     if (!textEl) return;
     if (t) {
       textEl.textContent = t.text;
       textEl.classList.remove('empty');
       tagEl.textContent = t.custom ? '내 정답 문장' : '책 정답';
-      noteEl.textContent = t.custom ? '직접 적은 문장으로 비교해요' : '';
+      noteEl.textContent = t.custom ? '직접 적은 문장이에요' : '';
       resetBtn.hidden = !t.custom;
       resetBtn.style.display = t.custom ? '' : 'none';
     } else {
@@ -923,6 +686,10 @@
       noteEl.textContent = '';
       resetBtn.hidden = true;
       resetBtn.style.display = 'none';
+    }
+    if (speakBtn) {
+      speakBtn.hidden = !t;
+      speakBtn.style.display = t ? '' : 'none';
     }
   }
 
@@ -937,19 +704,6 @@
     btn.setAttribute('aria-pressed', all ? 'true' : 'false');
     btn.textContent = all ? '전체 정답 숨기기' : '전체 정답 보기';
   }
-  function renderTalkCompareIfVisible(card) {
-    var box = $('.compare', card);
-    if (!box) return;
-    var id = card.getAttribute('data-id');
-    if (!allTalkRevealed(card) || !sayLabel(id) || !getTarget(id)) {
-      box.hidden = true;
-      box.innerHTML = '';
-    } else {
-      renderCompare(id, card);
-    }
-    var result = $('.result', card);
-    if (result && !result.hidden) renderResult(id, card);
-  }
   function toggleAllTalkAnswers(card) {
     var on = !allTalkRevealed(card);
     $all('.talk-reveal', card).forEach(function (rb) {
@@ -961,7 +715,6 @@
       if (on) renderTalkLineAnswer(rb.getAttribute('data-line-id'), lineEl);
     });
     syncTalkAllBtn(card);
-    renderTalkCompareIfVisible(card);
   }
 
   function bindTalkCard(card) {
@@ -981,7 +734,6 @@
         answer.hidden = !on;
         if (on) renderTalkLineAnswer(lineId, lineEl);
         syncTalkAllBtn(card);
-        renderTalkCompareIfVisible(card);
       });
       $('.edit-btn', lineEl).addEventListener('click', function () {
         var t = getLineTarget(lineId);
@@ -994,35 +746,29 @@
       $('.save-en', lineEl).addEventListener('click', function () {
         var v = textarea.value.replace(/\s+/g, ' ').trim();
         if (v) state.customEn[lineId] = v; else delete state.customEn[lineId];
-        saveStateSoon();
+        saveStateNow();
         editArea.hidden = true;
         renderTalkLineAnswer(lineId, lineEl);
-        renderTalkCompareIfVisible(card);
       });
       $('.reset-btn', lineEl).addEventListener('click', function () {
         delete state.customEn[lineId];
-        saveStateSoon();
+        saveStateNow();
         renderTalkLineAnswer(lineId, lineEl);
-        renderTalkCompareIfVisible(card);
+      });
+      var spb = $('.speak-answer-btn', lineEl);
+      if (spb) spb.addEventListener('click', function () {
+        var t = getLineTarget(lineId);
+        if (t) speakText(t.text, spb);
       });
       renderTalkLineAnswer(lineId, lineEl);
     });
 
     $('.talk-all-btn', card).addEventListener('click', function () { toggleAllTalkAnswers(card); });
-
-    $('.stt-btn', card).addEventListener('click', function () {
-      if (pendingStart && pendingStart.id === id) { cancelPendingStart(); return; }
-      if (activeSR && activeSR.id === id) { cancelPendingStart(); stopSR(); return; }
-      startSTT(id, card);
-    });
     bindRecallButtons(id, card);
-
-    var said = sayLabel(id);
-    if (said) renderResult(id, card);
+    bindSpokenAndLecture(card, id);
   }
 
   function renderDay(dayNo) {
-    stopAllMedia(true);
     var day = DAYS[dayNo - 1];
     if (!day) { location.hash = '#/'; return; }
     state.lastDay = dayNo; saveStateSoon();
@@ -1074,23 +820,13 @@
       '</section>' +
       videoHtml(day) +
       secHtml + nav +
-      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. 🎤 말해보기로 말하면 일치율과 단어별 비교를 보여 줘요.<br>⚡ 바로 생각남 / 🤔 막힘을 눌러 두면 첫 페이지에서 막힌 문장만 모아 볼 수 있어요.</p>';
+      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. ✅ 말함 (+1)을 누르면 말한 횟수와 진행률이 올라가요.<br>🔊 듣기로 영어 발음을 들을 수 있어요. ⚡ 바로 생각남 / 🤔 막힘을 눌러 두면 첫 페이지에서 막힌 문장만 모아 볼 수 있어요.</p>';
 
-    // lazy-load the youtube iframe when opened
+    // lazy-load the youtube iframe when opened manually
     var vd = document.getElementById('videoDetails');
     if (vd) {
       vd.addEventListener('toggle', function () {
-        if (vd.open && !vd.dataset.loaded) {
-          vd.dataset.loaded = '1';
-          var frame = document.createElement('iframe');
-          frame.src = vd.dataset.src;
-          frame.title = 'Day ' + dayNo + ' 강의 영상';
-          frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
-          frame.allowFullscreen = true;
-          frame.referrerPolicy = 'strict-origin-when-cross-origin';
-          frame.loading = 'lazy';
-          document.getElementById('videoRatio').appendChild(frame);
-        }
+        if (vd.open && !vd.dataset.loaded) loadLectureFrame(null);
       });
     }
 
@@ -1122,7 +858,6 @@
   var homeTab = 'all';     // all | stuck
   var pendingFocusId = null;
   function renderHome() {
-    stopAllMedia(true);
     var top = document.getElementById('topbar');
     top.innerHTML = '<div class="topbar-inner"><div class="brand"><b>빨모쌤의 영어회화 기초표현 100</b><small>말하기 연습 · DAY 001–100</small></div></div>';
 
@@ -1272,7 +1007,6 @@
     window.scrollTo(0, 0);
   }
   window.addEventListener('hashchange', route);
-  window.addEventListener('pagehide', function () { stopAllMedia(true); saveStateNow(); });
-  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopAllMedia(true); } });
+  window.addEventListener('pagehide', function () { saveStateNow(); });
   route();
 })();
