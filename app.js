@@ -156,21 +156,36 @@
   var player = new Audio();
   var playingId = null;
   var playingUrl = null;
+  var recPending = false;     // getUserMedia is in flight — blocks a second start
+  var lastMediaStopAt = 0;    // last time tracks / playback / SR were released
+  var IOS_AUDIO_RESET_MS = 150; // iOS Safari needs a beat to reset its audio session
 
   function stopPlayer() {
+    try { player.onended = null; } catch (e) {}
     try { player.pause(); } catch (e) {}
+    // Drop the source and reload so iOS Safari releases the playback audio session
+    try { player.removeAttribute('src'); player.load(); } catch (e) {}
     if (playingUrl) { try { URL.revokeObjectURL(playingUrl); } catch (e) {} }
     playingUrl = null; playingId = null;
+    lastMediaStopAt = Date.now();
   }
   function stopRecorder(discard) {
     if (!activeRec) return;
-    if (discard) activeRec.discard = true;
-    try { if (activeRec.recorder.state !== 'inactive') activeRec.recorder.stop(); } catch (e) {}
+    var rec = activeRec;
+    // Only a recorder that is still running is cancelled; one that is already
+    // stopping keeps its pending save.
+    if (discard && rec.recorder.state !== 'inactive') rec.discard = true;
+    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
+    // Stop the tracks right after recorder.stop() so iOS releases the mic
+    // before the next getUserMedia (onstop still fires and finalizes).
+    try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    lastMediaStopAt = Date.now();
   }
   function stopSR(discard) {
     if (!activeSR) return;
     if (discard) activeSR.discard = true;
-    try { activeSR.rec.stop(); } catch (e) {}
+    try { if (discard && activeSR.rec.abort) activeSR.rec.abort(); else activeSR.rec.stop(); } catch (e) {}
+    lastMediaStopAt = Date.now();
   }
   function stopAllMedia(discard) {
     stopPlayer();
@@ -426,39 +441,64 @@
       setStatus(card, '이 브라우저에서는 녹음을 지원하지 않아요.', 'err');
       return;
     }
+    if (recPending) return;
+    recPending = true;
     stopAllMedia(true);
     setStatus(card, '마이크를 준비하고 있어요…', 'info');
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      var mime = pickRecMime();
-      var recorder;
-      try { recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
-      catch (e) { try { recorder = new MediaRecorder(stream); } catch (e2) { stream.getTracks().forEach(function (t) { t.stop(); }); setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; } }
-      var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null };
-      activeRec = rec;
-      recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) rec.chunks.push(ev.data); };
-      recorder.onstop = function () { finalizeRecording(rec); };
-      recorder.onerror = function () { setStatus(card, '녹음 중 문제가 생겼어요. 다시 시도해 주세요.', 'err'); };
-      try { recorder.start(); } catch (e) { stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
-      card.classList.add('recording');
-      setRecBtn(card, true);
-      rec.timer = setInterval(function () {
-        setStatus(card, '● 녹음 중… ' + fmtDur(Date.now() - rec.startAt) + ' · 버튼을 누르면 멈춰요', 'rec');
-      }, 250);
-      setStatus(card, '● 녹음 중… 0:00 · 버튼을 누르면 멈춰요', 'rec');
-    }).catch(function (err) {
-      var msg = '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.';
-      if (err && err.name === 'NotFoundError') msg = '마이크를 찾을 수 없어요.';
-      setStatus(card, msg, 'err');
-    });
+    // Wait a beat before getUserMedia so the iOS audio session fully resets
+    // after any previous recorder / speech recognition / playback.
+    setTimeout(function () {
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        recPending = false;
+        if (card && !document.body.contains(card)) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+        var mime = pickRecMime();
+        var recorder = null;
+        if (mime) {
+          try { recorder = new MediaRecorder(stream, { mimeType: mime }); } catch (e) { recorder = null; }
+        }
+        if (!recorder) {
+          try { recorder = new MediaRecorder(stream); } catch (e2) { stream.getTracks().forEach(function (t) { t.stop(); }); setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
+        }
+        var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null };
+        activeRec = rec;
+        recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) rec.chunks.push(ev.data); };
+        recorder.onstop = function () { finalizeRecording(rec); };
+        recorder.onerror = function () {
+          if (activeRec === rec) rec.discard = true;
+          setStatus(card, '녹음 중 문제가 생겼어요. 다시 시도해 주세요.', 'err');
+        };
+        // 250ms timeslice so audio arrives steadily instead of only at stop()
+        var started = false;
+        try { recorder.start(250); started = true; } catch (e) {}
+        if (!started) { try { recorder.start(); started = true; } catch (e2) {} }
+        if (!started) { stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
+        card.classList.add('recording');
+        setRecBtn(card, true);
+        rec.timer = setInterval(function () {
+          setStatus(card, '● 녹음 중… ' + fmtDur(Date.now() - rec.startAt) + ' · 버튼을 누르면 멈춰요', 'rec');
+        }, 250);
+        setStatus(card, '● 녹음 중… 0:00 · 버튼을 누르면 멈춰요', 'rec');
+      }).catch(function (err) {
+        recPending = false;
+        var msg = '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.';
+        if (err && err.name === 'NotFoundError') msg = '마이크를 찾을 수 없어요.';
+        setStatus(card, msg, 'err');
+      });
+    }, IOS_AUDIO_RESET_MS);
   }
   function stopActiveRecording() {
     if (!activeRec) return;
-    try { activeRec.recorder.stop(); } catch (e) {}
+    var rec = activeRec;
+    // Flush what is buffered so far — on iOS Safari data can arrive only late
+    try { if (rec.recorder.state === 'recording') rec.recorder.requestData(); } catch (e) {}
+    try { if (rec.recorder.state !== 'inactive') rec.recorder.stop(); } catch (e) {}
+    lastMediaStopAt = Date.now();
   }
   function finalizeRecording(rec) {
     if (rec.timer) clearInterval(rec.timer);
     try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
     if (activeRec === rec) activeRec = null;
+    lastMediaStopAt = Date.now();
     var card = rec.card || document.getElementById('card-' + rec.id);
     if (card) {
       card.classList.remove('recording');
@@ -466,19 +506,31 @@
     }
     if (rec.discard) return;
     var dur = Date.now() - rec.startAt;
-    var btype = rec.recorder.mimeType || (rec.chunks[0] && rec.chunks[0].type) || 'audio/mp4';
-    var blob = new Blob(rec.chunks, { type: btype });
-    if (!blob.size) {
-      if (card) setStatus(card, '녹음이 비어 있어요. 다시 시도해 주세요.', 'err');
-      return;
-    }
-    dbPut({ id: rec.id, blob: blob, mime: blob.type, updatedAt: Date.now(), duration: dur }).then(function () {
-      if (card) {
-        setStatus(card, '녹음 저장됨 · ' + fmtDur(dur), '');
-        refreshAudioButtons(rec.id, card);
+    var finished = false;
+    function save() {
+      if (finished) return;
+      finished = true;
+      var btype = rec.recorder.mimeType || (rec.chunks[0] && rec.chunks[0].type) || 'audio/mp4';
+      var blob = new Blob(rec.chunks, { type: btype });
+      if (!blob.size) {
+        if (card) setStatus(card, '녹음이 비어 있어요. 다시 시도해 주세요.', 'err');
+        return;
       }
-      markSpoken(rec.id, { type: 'record' });
-    });
+      dbPut({ id: rec.id, blob: blob, mime: blob.type, updatedAt: Date.now(), duration: dur }).then(function () {
+        if (card) {
+          setStatus(card, '녹음 저장됨 · ' + fmtDur(dur), '');
+          refreshAudioButtons(rec.id, card);
+        }
+        markSpoken(rec.id, { type: 'record' });
+      });
+    }
+    if (rec.chunks.length) {
+      save();
+    } else {
+      // On iOS WebKit the last dataavailable can land just after onstop — give it a moment
+      if (card) setStatus(card, '녹음을 마무리하고 있어요…', 'info');
+      setTimeout(save, 120);
+    }
   }
 
   /* ---------------- speech recognition ---------------- */
@@ -670,7 +722,7 @@
     });
 
     $('.rec-btn', card).addEventListener('click', function () {
-      if (activeRec && activeRec.id === id) { stopActiveRecording(); return; }
+      if (activeRec && activeRec.id === id && activeRec.recorder.state !== 'inactive') { stopActiveRecording(); return; }
       startRecording(id, card);
     });
     $('.play-btn', card).addEventListener('click', function () { playRecording(id, card); });
