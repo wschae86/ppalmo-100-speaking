@@ -289,6 +289,16 @@
     if (card) updateSpokenUI(id, card);
     var dayNo = isTalkUnit(id) ? parseInt(id, 10) : (ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10));
     if (dayNo) updateDayProgressUI(dayNo);
+    updateOverallProgressUI();
+  }
+
+  function updateOverallProgressUI() {
+    var el = document.getElementById('overallProgText');
+    if (!el) return;
+    var o = overallCounts();
+    el.textContent = o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 항목';
+    var bar = document.getElementById('overallProgBar');
+    if (bar) bar.style.width = (o.total ? Math.round(100 * o.done / o.total) : 0) + '%';
   }
 
   function updateDayProgressUI(dayNo) {
@@ -881,8 +891,8 @@
         '<div class="kicker">SPEAKING PRACTICE</div>' +
         '<h1>빨모쌤의 영어회화<br>기초표현 100</h1>' +
         '<p class="sub">복습노트의 문장을 소리 내어 말해 보세요 · 하루 한 표현</p>' +
-        '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span>' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 항목</span></div>' +
-        '<div class="bar"><i style="width:' + pct + '%"></i></div></div>' +
+        '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span id="overallProgText">' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 항목</span></div>' +
+        '<div class="bar"><i id="overallProgBar" style="width:' + pct + '%"></i></div></div>' +
         '<div class="overall study-overview"><div class="overall-row"><span>📚 공부한 Day</span><span>' + st.days + ' / ' + DAYS.length + ' · 총 ' + st.total + '회</span></div>' +
         '<div class="bar study-bar"><i style="width:' + spct + '%"></i></div></div>' +
         '<div class="overall stuck-overview"><div class="overall-row"><span>🤔 막혔던 문장</span><span><span id="heroStuckCount">' + stuckCount + '</span>개</span></div></div>' +
