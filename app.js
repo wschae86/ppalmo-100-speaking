@@ -1,0 +1,864 @@
+/* 빨모쌤의 영어회화 기초표현 100 · 말하기 연습 */
+(function () {
+  'use strict';
+
+  var DATA = window.PPALMO_DATA;
+  var DAYS = DATA.days;
+  var LS_KEY = 'ppalmo100.state.v1';
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  /* ---------------- state ---------------- */
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(LS_KEY);
+      if (raw) {
+        var s = JSON.parse(raw);
+        if (s && typeof s === 'object') {
+          s.spoken = s.spoken || {};
+          s.customEn = s.customEn || {};
+          s.transcripts = s.transcripts || {};
+          return s;
+        }
+      }
+    } catch (e) {}
+    return { spoken: {}, customEn: {}, transcripts: {}, lastDay: null };
+  }
+  var state = loadState();
+  var saveStateSoon = (function () {
+    var t = null;
+    return function () {
+      if (t) clearTimeout(t);
+      t = setTimeout(function () {
+        try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      }, 60);
+    };
+  })();
+  function saveStateNow() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+  }
+
+  /* ---------------- helpers ---------------- */
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  var ITEM_MAP = {};
+  DAYS.forEach(function (day) {
+    day.sections.forEach(function (sec, si) {
+      sec.subs.forEach(function (sub, bi) {
+        sub.items.forEach(function (it, ii) {
+          var id = day.day + '-' + si + '-' + bi + '-' + ii;
+          var badge;
+          if (sec.type === '대화문') badge = { kind: 'sp', text: it.sp || '·' };
+          else if (sec.type === 'DRILL IT') badge = { kind: 'num', text: String(ii + 1) };
+          else badge = { kind: 'dot', text: '•' };
+          ITEM_MAP[id] = { id: id, day: day.day, si: si, bi: bi, ii: ii, sec: sec, sub: sub, item: it, badge: badge };
+        });
+      });
+    });
+  });
+
+  function dayIds(dayNo) {
+    var out = [];
+    var day = DAYS[dayNo - 1];
+    day.sections.forEach(function (sec, si) {
+      sec.subs.forEach(function (sub, bi) {
+        sub.items.forEach(function (it, ii) { out.push(dayNo + '-' + si + '-' + bi + '-' + ii); });
+      });
+    });
+    return out;
+  }
+  function dayCounts(dayNo) {
+    var ids = dayIds(dayNo), done = 0;
+    ids.forEach(function (id) { if (state.spoken[id] && state.spoken[id].n > 0) done++; });
+    return { done: done, total: ids.length };
+  }
+  function overallCounts() {
+    var done = 0, total = 0;
+    Object.keys(ITEM_MAP).forEach(function (id) {
+      total++;
+      if (state.spoken[id] && state.spoken[id].n > 0) done++;
+    });
+    return { done: done, total: total };
+  }
+
+  function sayLabel(n) {
+    var s = state.transcripts[n];
+    return s && s.said ? s.said : '';
+  }
+  function getTarget(id) {
+    var c = state.customEn[id];
+    if (c && c.trim()) return { text: c.trim(), custom: true };
+    var it = ITEM_MAP[id].item;
+    if (it.en && it.en.trim()) return { text: it.en.trim(), custom: false };
+    return null;
+  }
+
+  /* ---------------- IndexedDB audio ---------------- */
+  var DB_NAME = 'ppalmo100-audio', STORE = 'recordings', dbPromise = null;
+  var memAudio = {}; // fallback when IndexedDB is unavailable
+  function openDB() {
+    if (!dbPromise) {
+      dbPromise = new Promise(function (res, rej) {
+        try {
+          var req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = function () {
+            if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: 'id' });
+          };
+          req.onsuccess = function () { res(req.result); };
+          req.onerror = function () { rej(req.error); };
+        } catch (e) { rej(e); }
+      });
+    }
+    return dbPromise;
+  }
+  function dbGet(id) {
+    if (memAudio[id]) return Promise.resolve(memAudio[id]);
+    return openDB().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(STORE, 'readonly');
+        var r = tx.objectStore(STORE).get(id);
+        r.onsuccess = function () { res(r.result || null); };
+        r.onerror = function () { rej(r.error); };
+      });
+    }).catch(function () { return null; });
+  }
+  function dbPut(rec) {
+    memAudio[rec.id] = rec;
+    return openDB().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).put(rec);
+        tx.oncomplete = function () { res(true); };
+        tx.onerror = function () { rej(tx.error); };
+      });
+    }).catch(function () { return false; });
+  }
+  function dbDel(id) {
+    delete memAudio[id];
+    return openDB().then(function (db) {
+      return new Promise(function (res) {
+        var tx = db.transaction(STORE, 'readwrite');
+        tx.objectStore(STORE).delete(id);
+        tx.oncomplete = function () { res(true); };
+        tx.onerror = function () { res(false); };
+      });
+    }).catch(function () { return false; });
+  }
+
+  /* ---------------- media managers ---------------- */
+  var activeRec = null;   // {id, recorder, stream, chunks, startAt, card, timer, discard}
+  var activeSR = null;    // {id, rec, finalText, interimText, card, error}
+  var player = new Audio();
+  var playingId = null;
+  var playingUrl = null;
+
+  function stopPlayer() {
+    try { player.pause(); } catch (e) {}
+    if (playingUrl) { try { URL.revokeObjectURL(playingUrl); } catch (e) {} }
+    playingUrl = null; playingId = null;
+  }
+  function stopRecorder(discard) {
+    if (!activeRec) return;
+    if (discard) activeRec.discard = true;
+    try { if (activeRec.recorder.state !== 'inactive') activeRec.recorder.stop(); } catch (e) {}
+  }
+  function stopSR(discard) {
+    if (!activeSR) return;
+    if (discard) activeSR.discard = true;
+    try { activeSR.rec.stop(); } catch (e) {}
+  }
+  function stopAllMedia(discard) {
+    stopPlayer();
+    stopRecorder(discard !== false);
+    stopSR(discard !== false);
+  }
+
+  function pickRecMime() {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    var list = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    for (var i = 0; i < list.length; i++) if (MediaRecorder.isTypeSupported(list[i])) return list[i];
+    return '';
+  }
+
+  /* ---------------- cards UI ---------------- */
+  function setStatus(card, text, cls) {
+    var el = $('.status', card);
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'status' + (cls ? ' ' + cls : '');
+  }
+  function fmtDur(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    var m = Math.floor(s / 60);
+    return m + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function updateSpokenUI(id, card) {
+    var sp = state.spoken[id];
+    var flag = $('.spoken-flag', card);
+    if (sp && sp.n > 0) {
+      card.classList.add('spoken');
+      if (!flag) {
+        flag = document.createElement('span');
+        flag.className = 'spoken-flag';
+        var actions = $('.actions', card);
+        actions.parentNode.insertBefore(flag, actions.nextSibling);
+      }
+      flag.textContent = '✅ 말해봄' + (sp.n > 1 ? ' ×' + sp.n : '');
+    } else if (flag) {
+      flag.remove();
+    }
+  }
+
+  function markSpoken(id, opts) {
+    opts = opts || {};
+    var prev = state.spoken[id] || {};
+    state.spoken[id] = {
+      n: (prev.n || 0) + 1,
+      last: Date.now(),
+      transcript: opts.transcript !== undefined ? opts.transcript : prev.transcript
+    };
+    saveStateSoon();
+    var card = document.getElementById('card-' + id);
+    if (card) updateSpokenUI(id, card);
+    updateDayProgressUI(ITEM_MAP[id].day);
+  }
+
+  function updateDayProgressUI(dayNo) {
+    var el = document.getElementById('dayProgText');
+    if (!el || !el.dataset.day || +el.dataset.day !== dayNo) return;
+    var c = dayCounts(dayNo);
+    el.textContent = c.done + ' / ' + c.total + ' 완료';
+    var bar = document.getElementById('dayProgBar');
+    if (bar) bar.style.width = (c.total ? Math.round(100 * c.done / c.total) : 0) + '%';
+  }
+
+  function renderAnswerText(id, card) {
+    var t = getTarget(id);
+    var textEl = $('.answer-text', card);
+    var tagEl = $('.answer-tag', card);
+    var noteEl = $('.answer-note', card);
+    var resetBtn = $('.reset-btn', card);
+    if (t) {
+      textEl.textContent = t.text;
+      textEl.classList.remove('empty');
+      tagEl.textContent = t.custom ? '내 정답 문장' : '책 정답';
+      noteEl.textContent = t.custom ? '직접 적은 문장으로 비교해요' : '';
+      resetBtn.hidden = !t.custom;
+      resetBtn.style.display = t.custom ? '' : 'none';
+    } else {
+      textEl.textContent = '아직 정답 문장이 없어요. ✏️ 버튼을 눌러 직접 적어 보세요.';
+      textEl.classList.add('empty');
+      tagEl.textContent = '정답 없음';
+      noteEl.textContent = '';
+      resetBtn.hidden = true;
+      resetBtn.style.display = 'none';
+    }
+  }
+
+  function toggleReveal(id, card) {
+    var btn = $('.reveal-btn', card);
+    var answer = $('.answer', card);
+    var on = btn.getAttribute('aria-pressed') !== 'true';
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
+    btn.textContent = on ? '🙈' : '👁️';
+    answer.hidden = !on;
+    if (on) renderCompare(id, card);
+  }
+
+  /* ---------------- comparison ---------------- */
+  var CONTRACT = {
+    "i'm": 'i am', "i've": 'i have', "i'll": 'i will', "i'd": 'i would',
+    "you're": 'you are', "you've": 'you have', "you'll": 'you will', "you'd": 'you would',
+    "we're": 'we are', "we've": 'we have', "we'll": 'we will', "we'd": 'we would',
+    "they're": 'they are', "they've": 'they have', "they'll": 'they will', "they'd": 'they would',
+    "he's": 'he is', "she's": 'she is', "it's": 'it is', "that's": 'that is',
+    "what's": 'what is', "who's": 'who is', "there's": 'there is', "here's": 'here is',
+    "let's": 'let us', "don't": 'do not', "doesn't": 'does not', "didn't": 'did not',
+    "isn't": 'is not', "aren't": 'are not', "wasn't": 'was not', "weren't": 'were not',
+    "won't": 'will not', "can't": 'cannot', "couldn't": 'could not', "shouldn't": 'should not',
+    "wouldn't": 'would not', "haven't": 'have not', "hasn't": 'has not', "hadn't": 'had not',
+    "mustn't": 'must not', "ain't": 'is not', "gonna": 'going to', "wanna": 'want to',
+    "gotta": 'got to', "it'll": 'it will', "that'll": 'that will', "she'll": 'she will',
+    "he'll": 'he will', "this'll": 'this will'
+  };
+  function normalizeWords(text) {
+    var t = String(text || '').toLowerCase().replace(/[’`]/g, "'");
+    t = t.replace(/[.,!?;:"“”()\[\]\-–—…~]/g, ' ');
+    var out = [];
+    t.split(/\s+/).forEach(function (w) {
+      if (!w) return;
+      w = w.replace(/^'+|'+$/g, '');
+      if (!w) return;
+      if (CONTRACT[w]) out.push.apply(out, CONTRACT[w].split(' '));
+      else out.push(w);
+    });
+    return out;
+  }
+  function alignWords(target, said) {
+    var n = target.length, m = said.length;
+    var dp = [];
+    for (var i = 0; i <= n; i++) dp.push(new Array(m + 1).fill(0));
+    for (i = n - 1; i >= 0; i--) {
+      for (j = m - 1; j >= 0; j--) {
+        dp[i][j] = target[i] === said[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    i = 0; j = 0;
+    var ops = [];
+    while (i < n && j < m) {
+      if (target[i] === said[j]) { ops.push({ t: 'ok', w: target[i] }); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push({ t: 'miss', w: target[i] }); i++; }
+      else { ops.push({ t: 'extra', w: said[j] }); j++; }
+    }
+    while (i < n) { ops.push({ t: 'miss', w: target[i] }); i++; }
+    while (j < m) { ops.push({ t: 'extra', w: said[j] }); j++; }
+    var merged = [];
+    for (var k = 0; k < ops.length; k++) {
+      var o = ops[k];
+      if (o.t === 'miss' && ops[k + 1] && ops[k + 1].t === 'extra') {
+        merged.push({ t: 'diff', w: o.w, said: ops[k + 1].w });
+        k++;
+      } else merged.push(o);
+    }
+    return merged;
+  }
+  function computeMatch(targetText, saidText) {
+    var tw = normalizeWords(targetText), sw = normalizeWords(saidText);
+    if (!tw.length) return null;
+    var ops = alignWords(tw, sw);
+    var ok = 0;
+    ops.forEach(function (o) { if (o.t === 'ok') ok++; });
+    return { ops: ops, ok: ok, total: tw.length, score: ok / tw.length };
+  }
+
+  function renderCompare(id, card) {
+    var box = $('.compare', card);
+    if (!box) return;
+    var target = getTarget(id);
+    var said = sayLabel(id);
+    if (!target || !said) { box.hidden = true; box.innerHTML = ''; return; }
+    var res = computeMatch(target.text, said);
+    if (!res) { box.hidden = true; return; }
+    var pct = Math.round(res.score * 100);
+    var cls = res.score >= 0.9 ? 'hi' : res.score >= 0.6 ? 'mid' : 'lo';
+    var msg = res.score >= 0.9 ? '완벽에 가까워요!' : res.score >= 0.7 ? '좋아요!' : res.score >= 0.4 ? '조금만 더 해볼까요?' : '다시 한번 해볼까요?';
+    var chips = res.ops.filter(function (o) { return o.t !== 'extra'; }).map(function (o) {
+      if (o.t === 'ok') return '<span class="chip ok">' + esc(o.w) + '</span>';
+      if (o.t === 'diff') return '<span class="chip diff">' + esc(o.w) + ' <small>→ ' + esc(o.said) + '</small></span>';
+      return '<span class="chip miss">' + esc(o.w) + ' <small>(빠짐)</small></span>';
+    }).join('');
+    box.innerHTML = '<div class="score-line">일치율 <span class="' + cls + '">' + pct + '%</span> · ' + res.ok + '/' + res.total + ' 단어 일치 <span class="' + cls + '">' + msg + '</span></div>' +
+      '<div class="chips">' + chips + '</div>';
+    box.hidden = false;
+  }
+
+  function gradeWord(targetText, saidText) {
+    var res = computeMatch(targetText, saidText);
+    if (!res) return '';
+    var pct = Math.round(res.score * 100);
+    var msg = res.score >= 0.9 ? '아주 좋아요!' : res.score >= 0.7 ? '좋아요!' : res.score >= 0.4 ? '조금만 더!' : '다시 한번 해볼까요?';
+    return '일치율 ' + pct + '% (' + res.ok + '/' + res.total + ' 단어) · ' + msg;
+  }
+
+  /* ---------------- result block ---------------- */
+  function renderResult(id, card, liveText) {
+    var box = $('.result', card);
+    var said = liveText !== undefined ? liveText : sayLabel(id);
+    if (!said) { box.hidden = true; box.innerHTML = ''; return; }
+    var target = getTarget(id);
+    var html = '<div class="said-label">내가 말한 것</div><div class="said">' + esc(said) + '</div>';
+    if (target) {
+      html += '<div class="hint">💡 점수는 여기 보이고, 단어별 비교는 👁️ 버튼으로 정답을 보면 함께 보여요.</div>';
+    } else if (liveText === undefined) {
+      html += '<div class="hint">✏️ 정답 문장을 직접 적어 두면 말한 문장과 비교해 줄게요.</div>';
+    }
+    box.innerHTML = html;
+    box.hidden = false;
+    var compare = $('.compare', card);
+    if (compare && !$('.answer', card).hidden) renderCompare(id, card);
+    // Show score summary without revealing the target words: show only numbers
+    if (target && liveText === undefined) {
+      var res = computeMatch(target.text, said);
+      if (res) {
+        var pct = Math.round(res.score * 100);
+        var hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.style.color = '#0a5f92'; hint.style.fontWeight = '700';
+        hint.textContent = '일치율 ' + pct + '% · ' + res.ok + '/' + res.total + ' 단어 일치';
+        box.insertBefore(hint, box.children[2] || null);
+      }
+    }
+  }
+
+  /* ---------------- recording ---------------- */
+  function setRecBtn(card, on, text) {
+    var btn = $('.rec-btn', card);
+    if (!btn) return;
+    btn.classList.toggle('on', !!on);
+    btn.textContent = text || (on ? '⏹ 녹음 중지' : '🎙 녹음');
+  }
+  function setSttBtn(card, on) {
+    var btn = $('.stt-btn', card);
+    if (!btn) return;
+    btn.classList.toggle('on', !!on);
+    btn.textContent = on ? '⏹ 인식 중지' : '🎤 말해보기';
+  }
+  function refreshAudioButtons(id, card) {
+    var playBtn = $('.play-btn', card);
+    var delBtn = $('.del-btn', card);
+    dbGet(id).then(function (rec) {
+      var has = !!(rec && rec.blob);
+      if (has) memAudio[id] = rec;
+      if (playBtn) playBtn.disabled = !has;
+      if (delBtn) delBtn.hidden = !has;
+    });
+  }
+
+  function startRecording(id, card) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      setStatus(card, '이 브라우저에서는 녹음을 지원하지 않아요.', 'err');
+      return;
+    }
+    stopAllMedia(true);
+    setStatus(card, '마이크를 준비하고 있어요…', 'info');
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var mime = pickRecMime();
+      var recorder;
+      try { recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+      catch (e) { try { recorder = new MediaRecorder(stream); } catch (e2) { stream.getTracks().forEach(function (t) { t.stop(); }); setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; } }
+      var rec = { id: id, recorder: recorder, stream: stream, chunks: [], startAt: Date.now(), card: card, discard: false, timer: null };
+      activeRec = rec;
+      recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) rec.chunks.push(ev.data); };
+      recorder.onstop = function () { finalizeRecording(rec); };
+      recorder.onerror = function () { setStatus(card, '녹음 중 문제가 생겼어요. 다시 시도해 주세요.', 'err'); };
+      try { recorder.start(); } catch (e) { stream.getTracks().forEach(function (t) { t.stop(); }); activeRec = null; setStatus(card, '녹음을 시작할 수 없어요.', 'err'); return; }
+      card.classList.add('recording');
+      setRecBtn(card, true);
+      rec.timer = setInterval(function () {
+        setStatus(card, '● 녹음 중… ' + fmtDur(Date.now() - rec.startAt) + ' · 버튼을 누르면 멈춰요', 'rec');
+      }, 250);
+      setStatus(card, '● 녹음 중… 0:00 · 버튼을 누르면 멈춰요', 'rec');
+    }).catch(function (err) {
+      var msg = '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.';
+      if (err && err.name === 'NotFoundError') msg = '마이크를 찾을 수 없어요.';
+      setStatus(card, msg, 'err');
+    });
+  }
+  function stopActiveRecording() {
+    if (!activeRec) return;
+    try { activeRec.recorder.stop(); } catch (e) {}
+  }
+  function finalizeRecording(rec) {
+    if (rec.timer) clearInterval(rec.timer);
+    try { rec.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    if (activeRec === rec) activeRec = null;
+    var card = rec.card || document.getElementById('card-' + rec.id);
+    if (card) {
+      card.classList.remove('recording');
+      setRecBtn(card, false);
+    }
+    if (rec.discard) return;
+    var dur = Date.now() - rec.startAt;
+    var btype = rec.recorder.mimeType || (rec.chunks[0] && rec.chunks[0].type) || 'audio/mp4';
+    var blob = new Blob(rec.chunks, { type: btype });
+    if (!blob.size) {
+      if (card) setStatus(card, '녹음이 비어 있어요. 다시 시도해 주세요.', 'err');
+      return;
+    }
+    dbPut({ id: rec.id, blob: blob, mime: blob.type, updatedAt: Date.now(), duration: dur }).then(function () {
+      if (card) {
+        setStatus(card, '녹음 저장됨 · ' + fmtDur(dur), '');
+        refreshAudioButtons(rec.id, card);
+      }
+      markSpoken(rec.id, { type: 'record' });
+    });
+  }
+
+  /* ---------------- speech recognition ---------------- */
+  function startSTT(id, card) {
+    if (!SR) {
+      setStatus(card, '이 브라우저는 음성 인식을 지원하지 않아요. 🎙 녹음으로 연습해 보세요.', 'err');
+      return;
+    }
+    stopAllMedia(true);
+    var st = { id: id, rec: null, finalText: '', interimText: '', card: card, error: null };
+    var rec;
+    try { rec = new SR(); } catch (e) { setStatus(card, '음성 인식을 시작할 수 없어요.', 'err'); return; }
+    st.rec = rec;
+    rec.lang = 'en-US';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.maxAlternatives = 1;
+    activeSR = st;
+    rec.onstart = function () {
+      card.classList.add('listening');
+      setSttBtn(card, true);
+      setStatus(card, '🎧 듣고 있어요… 영어로 말해 보세요.', 'info');
+    };
+    rec.onresult = function (ev) {
+      var fin = '', inter = '';
+      for (var i = ev.resultIndex; i < ev.results.length; i++) {
+        var r = ev.results[i];
+        if (r.isFinal) fin += r[0].transcript + ' ';
+        else inter += r[0].transcript + ' ';
+      }
+      if (fin.trim()) st.finalText = (st.finalText + ' ' + fin.trim()).trim();
+      st.interimText = inter.trim();
+      var live = (st.finalText + ' ' + st.interimText).trim();
+      renderResult(id, card, live);
+    };
+    rec.onerror = function (ev) { st.error = ev && ev.error ? ev.error : 'unknown'; };
+    rec.onend = function () {
+      if (activeSR === st) activeSR = null;
+      card.classList.remove('listening');
+      setSttBtn(card, false);
+      if (st.discard) { setStatus(card, '', ''); return; }
+      var said = (st.finalText || st.interimText).trim();
+      if (said) {
+        finishRecognition(st, said);
+      } else {
+        var map = {
+          'not-allowed': '마이크 권한이 필요해요. 주소창의 설정에서 마이크를 허용해 주세요.',
+          'service-not-allowed': '마이크 권한이 필요해요.',
+          'no-speech': '잘 안 들렸어요. 다시 말해 볼래요?',
+          'audio-capture': '마이크를 찾을 수 없어요.',
+          'network': '음성 인식 서버에 연결하지 못했어요. 잠시 후 다시 해 주세요.',
+          'aborted': '인식을 멈췄어요.'
+        };
+        setStatus(card, map[st.error] || '음성 인식에 실패했어요. 다시 시도해 주세요.', st.error === 'aborted' ? 'info' : 'err');
+        if (!sayLabel(id)) { var box = $('.result', card); if (box) { box.hidden = true; box.innerHTML = ''; } }
+      }
+    };
+    try { rec.start(); } catch (e) { activeSR = null; setStatus(card, '음성 인식을 시작할 수 없어요. 다시 시도해 주세요.', 'err'); }
+  }
+  function finishRecognition(st, said) {
+    state.transcripts[st.id] = { said: said, at: Date.now() };
+    saveStateSoon();
+    markSpoken(st.id, { type: 'stt', transcript: said });
+    var card = st.card;
+    setStatus(card, '', '');
+    renderResult(st.id, card);
+  }
+
+  /* ---------------- playback ---------------- */
+  function startPlay(id, rec, card) {
+    stopPlayer();
+    playingUrl = URL.createObjectURL(rec.blob);
+    playingId = id;
+    player.src = playingUrl;
+    setPlayBtn(card, true);
+    player.onended = function () { setPlayBtn(card, false); stopPlayer(); };
+    try {
+      var pr = player.play();
+      if (pr && pr.catch) pr.catch(function () { setPlayBtn(card, false); setStatus(card, '녹음을 재생할 수 없어요.', 'err'); });
+    } catch (e) { setPlayBtn(card, false); setStatus(card, '녹음을 재생할 수 없어요.', 'err'); }
+  }
+  function playRecording(id, card) {
+    if (playingId === id) { stopPlayer(); setPlayBtn(card, false); return; }
+    stopAllMedia(true);
+    var cached = memAudio[id];
+    if (cached && cached.blob) { startPlay(id, cached, card); return; }
+    dbGet(id).then(function (rec) {
+      if (!rec || !rec.blob) { setStatus(card, '저장된 녹음이 없어요.', 'err'); return; }
+      memAudio[id] = rec;
+      startPlay(id, rec, card);
+    });
+  }
+  function setPlayBtn(card, on) {
+    var btn = $('.play-btn', card);
+    if (!btn) return;
+    btn.textContent = on ? '⏸ 멈춤' : '▶ 재생';
+  }
+
+  /* ---------------- rendering: day view ---------------- */
+  function videoHtml(day) {
+    if (day.video) {
+      var embed = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(day.video) + '?rel=0';
+      var watch = 'https://www.youtube.com/watch?v=' + encodeURIComponent(day.video);
+      return '<div class="video-box"><details id="videoDetails" data-src="' + esc(embed) + '">' +
+        '<summary>🎬 오늘의 강의 영상 보기 <span class="chev">▶</span></summary>' +
+        '<div class="ratio" id="videoRatio"></div>' +
+        '<div class="video-links"><a href="' + esc(watch) + '" target="_blank" rel="noopener">YouTube에서 열기 ↗</a></div>' +
+        '</details></div>';
+    }
+    var q = '빨모쌤의 영어회화 기초표현 100 Day ' + String(day.day).padStart(3, '0');
+    var url = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(q);
+    return '<div class="video-box"><a class="yt-search-btn" href="' + url + '" target="_blank" rel="noopener">' +
+      '<span class="red">▶</span><span>YouTube에서 Day ' + String(day.day).padStart(3, '0') + ' 영상 찾기<small>아직 영상이 등록되지 않았다면 유튜브 검색으로 찾아보세요</small></span></a></div>';
+  }
+
+  function cardHtml(info) {
+    var id = info.id, it = info.item, b = info.badge;
+    var badgeHtml;
+    if (b.kind === 'sp') badgeHtml = '<span class="badge sp-' + esc(b.text) + '">' + esc(b.text) + '</span>';
+    else if (b.kind === 'num') badgeHtml = '<span class="badge num">' + esc(b.text) + '</span>';
+    else badgeHtml = '<span class="badge dot">•</span>';
+    var sp = state.spoken[id];
+    return '<article class="card' + (sp && sp.n > 0 ? ' spoken' : '') + '" id="card-' + id + '" data-id="' + id + '">' +
+      '<div class="card-top">' + badgeHtml +
+        '<p class="ko">' + esc(it.ko) + '</p>' +
+        '<button class="reveal-btn" type="button" aria-label="정답 보기" aria-pressed="false">👁️</button>' +
+      '</div>' +
+      '<div class="answer" hidden>' +
+        '<div class="answer-head"><span class="answer-tag">English</span><span class="answer-note"></span></div>' +
+        '<div class="answer-text"></div>' +
+        '<div class="answer-actions">' +
+          '<button class="mini-btn edit-btn" type="button" aria-label="정답 문장 적기">✏️ 정답 문장 적기</button>' +
+          '<button class="mini-btn reset-btn" type="button" hidden>기본값으로</button>' +
+        '</div>' +
+        '<div class="edit-area" hidden>' +
+          '<textarea rows="2" placeholder="영어 정답 문장을 적어 보세요 (저장하면 이 기기에 남아요)"></textarea>' +
+          '<div class="edit-btns"><button class="save-en" type="button">저장</button><button class="cancel-en" type="button">취소</button></div>' +
+        '</div>' +
+        '<div class="compare" hidden></div>' +
+      '</div>' +
+      '<div class="actions">' +
+        '<button class="act rec rec-btn" type="button">🎙 녹음</button>' +
+        '<button class="act play play-btn" type="button" disabled>▶ 재생</button>' +
+        '<button class="act stt stt-btn" type="button">🎤 말해보기</button>' +
+        '<button class="act del del-btn" type="button" aria-label="녹음 삭제" hidden>🗑</button>' +
+      '</div>' +
+      '<div class="status"></div>' +
+      '<div class="result" hidden></div>' +
+      (sp && sp.n > 0 ? '<span class="spoken-flag">✅ 말해봄' + (sp.n > 1 ? ' ×' + sp.n : '') + '</span>' : '') +
+    '</article>';
+  }
+
+  function bindCard(card) {
+    var id = card.getAttribute('data-id');
+    var answer = $('.answer', card);
+    var editArea = $('.edit-area', card);
+    var textarea = $('textarea', editArea);
+
+    $('.reveal-btn', card).addEventListener('click', function () { toggleReveal(id, card); });
+
+    $('.edit-btn', card).addEventListener('click', function () {
+      var t = getTarget(id);
+      textarea.value = t ? t.text : '';
+      editArea.hidden = false;
+      textarea.focus();
+      try { textarea.setSelectionRange(textarea.value.length, textarea.value.length); } catch (e) {}
+      answer.hidden = false;
+      var rb = $('.reveal-btn', card);
+      if (rb.getAttribute('aria-pressed') !== 'true') toggleReveal(id, card);
+    });
+    $('.cancel-en', card).addEventListener('click', function () { editArea.hidden = true; });
+    $('.save-en', card).addEventListener('click', function () {
+      var v = textarea.value.replace(/\s+/g, ' ').trim();
+      if (v) state.customEn[id] = v; else delete state.customEn[id];
+      saveStateSoon();
+      editArea.hidden = true;
+      renderAnswerText(id, card);
+      renderCompare(id, card);
+      renderResult(id, card);
+      setStatus(card, v ? '정답 문장을 저장했어요.' : '', v ? 'info' : '');
+    });
+    $('.reset-btn', card).addEventListener('click', function () {
+      delete state.customEn[id];
+      saveStateSoon();
+      renderAnswerText(id, card);
+      renderCompare(id, card);
+      renderResult(id, card);
+    });
+
+    $('.rec-btn', card).addEventListener('click', function () {
+      if (activeRec && activeRec.id === id) { stopActiveRecording(); return; }
+      startRecording(id, card);
+    });
+    $('.play-btn', card).addEventListener('click', function () { playRecording(id, card); });
+    $('.stt-btn', card).addEventListener('click', function () {
+      if (activeSR && activeSR.id === id) { stopSR(); return; }
+      startSTT(id, card);
+    });
+    $('.del-btn', card).addEventListener('click', function () {
+      if (!window.confirm('이 문장의 녹음을 지울까요?')) return;
+      dbDel(id).then(function () {
+        if (playingId === id) stopPlayer();
+        refreshAudioButtons(id, card);
+        setStatus(card, '녹음을 지웠어요.', '');
+      });
+    });
+
+    renderAnswerText(id, card);
+    var said = sayLabel(id);
+    if (said) renderResult(id, card);
+    refreshAudioButtons(id, card);
+  }
+
+  function renderDay(dayNo) {
+    stopAllMedia(true);
+    var day = DAYS[dayNo - 1];
+    if (!day) { location.hash = '#/'; return; }
+    state.lastDay = dayNo; saveStateSoon();
+
+    var c = dayCounts(dayNo);
+    var top = document.getElementById('topbar');
+    top.innerHTML = '<div class="topbar-inner">' +
+      '<a class="back-btn" href="#/" aria-label="Day 목록으로">← 목록</a>' +
+      '<div class="dayhead"><div class="dn">DAY ' + String(dayNo).padStart(3, '0') + '</div>' +
+      '<div class="dt">' + esc(day.title) + '</div>' +
+      '<div class="dp">' + esc(day.pattern) + '</div></div></div>';
+
+    var secHtml = '';
+    day.sections.forEach(function (sec, si) {
+      var cls = sec.type === '대화문' ? 'talk' : sec.type === 'DRILL IT' ? 'drill' : 'further';
+      var icon = sec.type === '대화문' ? '💬' : sec.type === 'DRILL IT' ? '🎯' : '🚀';
+      secHtml += '<section class="sec"><h2 class="sec-title ' + cls + '"><span class="pill">' + esc(sec.type) + '</span>' + icon + '</h2>';
+      sec.subs.forEach(function (sub, bi) {
+        if (sub.label) secHtml += '<div class="sub-label">' + esc(sub.label) + '</div>';
+        sub.items.forEach(function (it, ii) {
+          var id = dayNo + '-' + si + '-' + bi + '-' + ii;
+          secHtml += cardHtml(ITEM_MAP[id]);
+        });
+      });
+      secHtml += '</section>';
+    });
+
+    var nav = '<nav class="day-nav">' +
+      (dayNo > 1 ? '<a href="#/day/' + (dayNo - 1) + '">← Day ' + String(dayNo - 1).padStart(3, '0') + '</a>' : '<span class="dis">← 이전</span>') +
+      '<a class="home" href="#/">목록</a>' +
+      (dayNo < 100 ? '<a href="#/day/' + (dayNo + 1) + '">Day ' + String(dayNo + 1).padStart(3, '0') + ' →</a>' : '<span class="dis">다음 →</span>') +
+      '</nav>';
+
+    var app = document.getElementById('app');
+    app.innerHTML =
+      '<section class="day-meta">' +
+        '<div class="row"><div><div class="title">' + esc(day.title) + '</div><div class="pattern">' + esc(day.pattern) + '</div></div>' +
+        '<div class="prog-text" id="dayProgText" data-day="' + dayNo + '">' + c.done + ' / ' + c.total + ' 완료</div></div>' +
+        '<div class="bar dark"><i id="dayProgBar" style="width:' + (c.total ? Math.round(100 * c.done / c.total) : 0) + '%"></i></div>' +
+      '</section>' +
+      videoHtml(day) +
+      secHtml + nav +
+      '<p class="footnote">정답 문장은 👁️ 버튼을 누를 때만 보여요. 🎙 녹음과 🎤 말해보기(음성인식)는 한 번에 하나씩 써 주세요.<br>녹음은 이 기기(브라우저 저장소)에만 저장돼요.</p>';
+
+    // lazy-load the youtube iframe when opened
+    var vd = document.getElementById('videoDetails');
+    if (vd) {
+      vd.addEventListener('toggle', function () {
+        if (vd.open && !vd.dataset.loaded) {
+          vd.dataset.loaded = '1';
+          var frame = document.createElement('iframe');
+          frame.src = vd.dataset.src;
+          frame.title = 'Day ' + dayNo + ' 강의 영상';
+          frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
+          frame.allowFullscreen = true;
+          frame.referrerPolicy = 'strict-origin-when-cross-origin';
+          frame.loading = 'lazy';
+          document.getElementById('videoRatio').appendChild(frame);
+        }
+      });
+    }
+
+    $all('.card', app).forEach(bindCard);
+  }
+
+  /* ---------------- rendering: home ---------------- */
+  var searchQuery = '';
+  function renderHome() {
+    stopAllMedia(true);
+    var top = document.getElementById('topbar');
+    top.innerHTML = '<div class="topbar-inner"><div class="brand"><b>빨모쌤의 영어회화 기초표현 100</b><small>말하기 연습 · DAY 001–100</small></div></div>';
+
+    var o = overallCounts();
+    var pct = o.total ? Math.round(100 * o.done / o.total) : 0;
+    var recentHtml = '';
+    if (state.lastDay) {
+      var ld = DAYS[state.lastDay - 1];
+      if (ld) {
+        recentHtml = '<a class="recent" href="#/day/' + ld.day + '"><span><b>이어서 하기 · DAY ' + String(ld.day).padStart(3, '0') + ' ' + esc(ld.title) + '</b>' +
+          '<small>이전에 보던 Day로 바로 가기</small></span><span class="go">계속하기 →</span></a>';
+      }
+    }
+
+    var app = document.getElementById('app');
+    app.innerHTML =
+      '<section class="hero">' +
+        '<div class="kicker">SPEAKING PRACTICE</div>' +
+        '<h1>빨모쌤의 영어회화<br>기초표현 100</h1>' +
+        '<p class="sub">복습노트의 문장을 소리 내어 말해 보세요 · 하루 한 표현</p>' +
+        '<div class="overall"><div class="overall-row"><span>전체 진행률</span><span>' + o.done.toLocaleString() + ' / ' + o.total.toLocaleString() + ' 문장</span></div>' +
+        '<div class="bar"><i style="width:' + pct + '%"></i></div></div>' +
+      '</section>' +
+      recentHtml +
+      '<div class="search-wrap"><span class="ic">🔎</span><input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Day 번호 · 제목 · 문장 검색 (예: 방금, 12, 추천)" value="' + esc(searchQuery) + '" aria-label="Day 검색"></div>' +
+      '<div class="search-info" id="searchInfo"></div>' +
+      '<div class="day-grid" id="dayGrid"></div>';
+
+    var input = document.getElementById('searchInput');
+    input.addEventListener('input', function () {
+      searchQuery = input.value;
+      updateDayList();
+    });
+    updateDayList();
+  }
+
+  function updateDayList() {
+    var q = searchQuery.trim().toLowerCase();
+    var grid = document.getElementById('dayGrid');
+    var info = document.getElementById('searchInfo');
+    if (!grid) return;
+    var html = '', shown = 0;
+    DAYS.forEach(function (day) {
+      var c = dayCounts(day.day);
+      var match = false, snip = '';
+      if (!q) match = true;
+      else {
+        var num = String(day.day), pad = String(day.day).padStart(3, '0');
+        if (num === q || pad.indexOf(q) === 0 || (q.length >= 2 && pad.indexOf(q) >= 0)) match = true;
+        else if (day.title.toLowerCase().indexOf(q) >= 0) match = true;
+        else if ((day.pattern || '').toLowerCase().indexOf(q) >= 0) match = true;
+        else {
+          for (var si = 0; si < day.sections.length && !match; si++) {
+            var subs = day.sections[si].subs;
+            for (var bi = 0; bi < subs.length && !match; bi++) {
+              var items = subs[bi].items;
+              for (var ii = 0; ii < items.length; ii++) {
+                if ((items[ii].ko || '').toLowerCase().indexOf(q) >= 0) {
+                  match = true;
+                  snip = (subs[bi].label ? subs[bi].label + ' · ' : '') + items[ii].ko;
+                  break;
+                }
+              }
+            }
+          }
+          if (!match && day.sections.some(function (s) { return s.subs.some(function (sb) { return sb.label && sb.label.toLowerCase().indexOf(q) >= 0; }); })) match = true;
+        }
+      }
+      if (!match) return;
+      shown++;
+      var done = c.total && c.done >= c.total;
+      html += '<a class="day-card' + (done ? ' done' : '') + '" href="#/day/' + day.day + '" data-day="' + day.day + '">' +
+        '<div class="no"><span>DAY ' + String(day.day).padStart(3, '0') + '</span>' + (day.video ? '<span class="vid" title="강의 영상 있음">🎬</span>' : '') + '</div>' +
+        '<div class="tt">' + esc(day.title) + '</div>' +
+        (snip ? '<div class="snip">' + esc(snip.length > 42 ? snip.slice(0, 42) + '…' : snip) + '</div>' : '') +
+        '<div class="pr"><span>' + c.done + ' / ' + c.total + ' 완료</span>' + (done ? '<span>✅</span>' : '') + '</div>' +
+        '<div class="bar"><i style="width:' + (c.total ? Math.round(100 * c.done / c.total) : 0) + '%"></i></div>' +
+      '</a>';
+    });
+    grid.innerHTML = html || '<div class="empty-state">검색과 맞는 Day가 없어요.<br>다른 단어나 Day 번호로 찾아보세요.</div>';
+    info.textContent = q ? ('검색 결과 ' + shown + '일') : ('전체 100일 · 문장을 누르면 정답을 볼 수 있어요');
+  }
+
+  /* ---------------- router ---------------- */
+  function route() {
+    var h = location.hash || '#/';
+    var m = h.match(/^#\/day\/(\d+)/);
+    if (m) {
+      var n = parseInt(m[1], 10);
+      if (n >= 1 && n <= 100) { renderDay(n); window.scrollTo(0, 0); return; }
+    }
+    renderHome();
+    window.scrollTo(0, 0);
+  }
+  window.addEventListener('hashchange', route);
+  window.addEventListener('pagehide', function () { stopAllMedia(true); saveStateNow(); });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) { stopRecorder(true); stopSR(true); } });
+  route();
+})();
