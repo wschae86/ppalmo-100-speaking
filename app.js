@@ -267,7 +267,7 @@
     var on = btn.getAttribute('aria-pressed') !== 'true';
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     btn.setAttribute('aria-label', on ? '정답 숨기기' : '정답 보기');
-    btn.textContent = on ? '🙈' : '👁️';
+    btn.textContent = '💡';
     answer.hidden = !on;
     if (on) renderCompare(id, card);
   }
@@ -375,7 +375,7 @@
     var target = getTarget(id);
     var html = '<div class="said-label">내가 말한 것</div><div class="said">' + esc(said) + '</div>';
     if (target) {
-      html += '<div class="hint">💡 점수는 여기 보이고, 단어별 비교는 👁️ 버튼으로 정답을 보면 함께 보여요.</div>';
+      html += '<div class="hint">💡 점수는 여기 보이고, 단어별 비교는 💡 버튼으로 정답을 보면 함께 보여요.</div>';
     } else if (liveText === undefined) {
       html += '<div class="hint">✏️ 정답 문장을 직접 적어 두면 말한 문장과 비교해 줄게요.</div>';
     }
@@ -604,7 +604,7 @@
     return '<article class="card' + (sp && sp.n > 0 ? ' spoken' : '') + '" id="card-' + id + '" data-id="' + id + '">' +
       '<div class="card-top">' + badgeHtml +
         '<p class="ko">' + esc(it.ko) + '</p>' +
-        '<button class="reveal-btn" type="button" aria-label="정답 보기" aria-pressed="false">👁️</button>' +
+        '<button class="reveal-btn" type="button" aria-label="정답 보기" aria-pressed="false">💡</button>' +
       '</div>' +
       '<div class="answer" hidden>' +
         '<div class="answer-head"><span class="answer-tag">English</span><span class="answer-note"></span></div>' +
@@ -737,7 +737,7 @@
       '</section>' +
       videoHtml(day) +
       secHtml + nav +
-      '<p class="footnote">정답 문장은 👁️ 버튼을 누를 때만 보여요. 🎙 녹음과 🎤 말해보기(음성인식)는 한 번에 하나씩 써 주세요.<br>녹음은 이 기기(브라우저 저장소)에만 저장돼요.</p>';
+      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. 🎙 녹음과 🎤 말해보기(음성인식)는 한 번에 하나씩 써 주세요.<br>녹음은 이 기기(브라우저 저장소)에만 저장돼요.</p>';
 
     // lazy-load the youtube iframe when opened
     var vd = document.getElementById('videoDetails');
