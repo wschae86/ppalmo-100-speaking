@@ -322,8 +322,33 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
 .act.rv.rv-stuck.on{background:#f59e0b;border-color:#f59e0b;color:#fff}
 .review-info{
   margin-top:8px;font-size:12px;font-weight:700;color:#4b5563;
-  background:#f5f7fa;border-radius:10px;padding:6px 10px;line-height:1.45;
+  background:#f5f7fa;border-radius:10px;padding:6px 8px 6px 10px;line-height:1.45;
+  display:flex;align-items:center;gap:8px;justify-content:space-between;
 }
+.review-info .review-text{flex:1 1 auto;min-width:0}
+.review-info .undo-btn{
+  flex:0 0 auto;min-height:34px;padding:0 10px;border-radius:9px;border:1.5px solid #cdd7e3;
+  background:#fff;color:var(--navy);font-size:12px;font-weight:800;white-space:nowrap;cursor:pointer;
+  display:inline-flex;align-items:center;gap:3px;
+}
+.review-info .undo-btn:active{transform:scale(.96);background:#eef2f7}
+.undo-toast{
+  position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));
+  transform:translate(-50%,16px);opacity:0;pointer-events:none;visibility:hidden;
+  width:calc(100% - 24px);max-width:520px;z-index:80;
+  display:flex;align-items:center;gap:10px;justify-content:space-between;
+  background:var(--navy);color:#fff;border-radius:14px;padding:9px 9px 9px 14px;
+  box-shadow:0 10px 26px rgba(0,0,0,.3);font-size:13px;font-weight:700;
+  transition:opacity .18s ease,transform .18s ease,visibility .18s;
+}
+.undo-toast.show{opacity:1;transform:translate(-50%,0);pointer-events:auto;visibility:visible}
+.undo-toast .toast-msg{flex:1 1 auto;min-width:0;line-height:1.35}
+.undo-toast .toast-undo{
+  flex:0 0 auto;min-height:40px;padding:0 12px;border-radius:10px;border:0;
+  background:var(--yellow);color:var(--navy);font-size:13px;font-weight:900;cursor:pointer;
+  display:inline-flex;align-items:center;gap:4px;white-space:nowrap;
+}
+.undo-toast .toast-undo:active{transform:scale(.96)}
 .review-info[data-status="recalled"]{background:var(--ok-bg);color:#166534}
 .review-info[data-status="fuzzy"]{background:#fffbea;color:#8a6a00}
 .review-info[data-status="stuck"]{background:#fff8ec;color:#9a5b00}

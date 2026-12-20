@@ -5,6 +5,7 @@
   var DATA = window.PPALMO_DATA;
   var DAYS = DATA.days;
   var LS_KEY = 'ppalmo100.state.v1';
+  var UNDO_MAX = 20;
 
   /* ---------------- state ---------------- */
   function loadState() {
@@ -16,11 +17,21 @@
           s.customEn = s.customEn || {};
           s.studyLogs = s.studyLogs || {};
           s.review = s.review || {};
+          s.undo = normalizeUndo(s.undo);
           return s;
         }
       }
     } catch (e) {}
-    return { customEn: {}, studyLogs: {}, review: {}, lastDay: null, schema: 2 };
+    return { customEn: {}, studyLogs: {}, review: {}, undo: [], lastDay: null, schema: 2 };
+  }
+  function normalizeUndo(a) {
+    if (!Array.isArray(a)) return [];
+    var out = [];
+    a.forEach(function (e) {
+      if (!e || typeof e !== 'object' || typeof e.id !== 'string' || !e.id) return;
+      out.push({ id: e.id, prev: (e.prev && typeof e.prev === 'object') ? e.prev : null, at: +e.at || 0 });
+    });
+    return out.slice(-UNDO_MAX);
   }
   var state = loadState();
   var saveStateSoon = (function () {
@@ -410,8 +421,115 @@
   function reviewSummaryText(r) {
     return '총 ' + r.totalCount + '회 (⚡' + r.recalledCount + ' · 😅' + r.fuzzyCount + ' · 🤔' + r.stuckCount + ') · 최근 ' + mdLabel(r.lastReviewed) + ' · 다음 ' + mdLabel(r.nextReview);
   }
+  function reviewInfoInnerHtml(id, r) {
+    return '<span class="review-text">' + esc(reviewSummaryText(r)) + '</span>' +
+      (hasUndo(id) ? '<button type="button" class="undo-btn" data-undo-id="' + esc(id) + '" aria-label="직전 기록으로 되돌리기">↩️ 되돌리기</button>' : '');
+  }
+  function bindUndoButtons(root, fallbackId) {
+    $all('.undo-btn', root).forEach(function (ub) {
+      ub.addEventListener('click', function (ev) {
+        if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+        var uid = ub.getAttribute('data-undo-id') || fallbackId;
+        if (uid && undoReview(uid)) {
+          hideToast();
+          refreshAfterReviewChange(uid);
+          showToast('↩️ 되돌렸어요', null, 1800);
+        }
+      });
+    });
+  }
+
+  /* ---------------- 하단 되돌리기 토스트 ---------------- */
+  var toastEl = null, toastTimer = null, toastUndoId = null;
+  var KIND_DONE_LABEL = { recalled: '⚡ 바로 기록됨', fuzzy: '😅 애매 기록됨', stuck: '🤔 막힘 기록됨' };
+  function itemShortLabel(id) {
+    var dayNo = idDayNo(id);
+    var dd = 'DAY ' + String(dayNo).padStart(3, '0');
+    if (isTalkUnit(id)) return dd + ' · 💬 대화문';
+    var day = DAYS[dayNo - 1], n = 0, found = 0;
+    if (day) {
+      day.sections.forEach(function (sec, si) {
+        if (sec.type === '대화문') return;
+        sec.subs.forEach(function (sub, bi) {
+          sub.items.forEach(function (it, ii) {
+            n++;
+            if (dayNo + '-' + si + '-' + bi + '-' + ii === id) found = n;
+          });
+        });
+      });
+    }
+    return dd + ' #' + (found || 1);
+  }
+  function ensureToast() {
+    if (toastEl) return toastEl;
+    toastEl = document.createElement('div');
+    toastEl.id = 'undoToast';
+    toastEl.className = 'undo-toast';
+    toastEl.setAttribute('role', 'status');
+    toastEl.setAttribute('aria-live', 'polite');
+    toastEl.innerHTML = '<span class="toast-msg"></span>' +
+      '<button type="button" class="toast-undo" hidden>↩️ 되돌리기</button>';
+    document.body.appendChild(toastEl);
+    toastEl.querySelector('.toast-undo').addEventListener('click', function () {
+      var uid = toastUndoId;
+      if (!uid) return;
+      hideToast();
+      if (undoReview(uid)) {
+        refreshAfterReviewChange(uid);
+        showToast('↩️ 되돌렸어요', null, 1800);
+      }
+    });
+    return toastEl;
+  }
+  function showToast(msg, undoId, ms) {
+    var el = ensureToast();
+    el.querySelector('.toast-msg').textContent = msg;
+    var btn = el.querySelector('.toast-undo');
+    toastUndoId = undoId || null;
+    btn.hidden = !undoId;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { hideToast(); }, ms || 4500);
+  }
+  function hideToast() {
+    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+    toastUndoId = null;
+    if (toastEl) toastEl.classList.remove('show');
+  }
+  function showUndoToast(id, kind) {
+    showToast(itemShortLabel(id) + ' · ' + (KIND_DONE_LABEL[kind] || '기록됨'), id, 4500);
+  }
+  /* ---------------- 실수 클릭 되돌리기 (Undo 스택) ---------------- */
+  // state.undo = [{ id, prev: review snapshot | null, at }] — 최근 UNDO_MAX건
+  function pushUndo(id) {
+    if (!Array.isArray(state.undo)) state.undo = [];
+    var prev = state.review[id] ? normalizeReview(state.review[id]) : null;
+    state.undo.push({ id: id, prev: prev, at: Date.now() });
+    if (state.undo.length > UNDO_MAX) state.undo = state.undo.slice(-UNDO_MAX);
+  }
+  function hasUndo(id) {
+    var a = state.undo || [];
+    for (var i = a.length - 1; i >= 0; i--) if (a[i].id === id) return true;
+    return false;
+  }
+  function undoReview(id) {
+    var a = state.undo || [];
+    for (var i = a.length - 1; i >= 0; i--) {
+      if (a[i].id === id) {
+        var entry = a.splice(i, 1)[0];
+        if (entry.prev) state.review[id] = normalizeReview(entry.prev);
+        else delete state.review[id];
+        saveStateNow();
+        return true;
+      }
+    }
+    return false;
+  }
+
   function applyReview(id, kind, dayOverride) {
+    if (kind !== 'recalled' && kind !== 'fuzzy' && kind !== 'stuck') return null;
     var today = dayOverride || todayStr();
+    pushUndo(id);
     var r = state.review[id] ? normalizeReview(state.review[id]) : emptyReview();
     r.totalCount += 1;
     r.lastReviewed = today;
@@ -431,8 +549,6 @@
       r.stuckCount += 1;
       r.status = 'stuck';
       r.nextReview = addDays(today, 1);
-    } else {
-      return null;
     }
     state.review[id] = r;
     saveStateNow();
@@ -456,11 +572,22 @@
         var actions = $('.actions', card);
         if (actions && actions.parentNode) actions.parentNode.insertBefore(info, actions.nextSibling);
       }
-      info.textContent = reviewSummaryText(r);
+      info.innerHTML = reviewInfoInnerHtml(id, r);
       info.setAttribute('data-status', st || '');
+      bindUndoButtons(info, id);
     } else if (info) {
       info.remove();
     }
+  }
+  function refreshAfterReviewChange(id) {
+    var card = document.getElementById('card-' + id);
+    if (card) updateCardReviewUI(id, card);
+    var dayNo = idDayNo(id);
+    if (dayNo) updateDayProgressUI(dayNo);
+    updateOverallProgressUI();
+    updateTodayList();
+    updateStuckList();
+    updateDayList();
   }
   function revealCardAnswer(id, card) {
     if (!card) return;
@@ -481,6 +608,7 @@
       if (dayNo) updateDayProgressUI(dayNo);
     }
     updateOverallProgressUI();
+    showUndoToast(id, kind);
   }
   function bindReviewButtons(card, id) {
     $all('.rv', card).forEach(function (b) {
@@ -608,7 +736,7 @@
         '<a class="act day-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">👉 해당 Day로</a>' +
         reviewButtonsHtml(id) +
       '</div>' +
-      '<div class="review-info" data-status="' + esc(r ? r.status : '') + '">' + esc(r ? reviewSummaryText(r) : '') + '</div>' +
+      (r && r.totalCount > 0 ? '<div class="review-info" data-status="' + esc(r.status) + '">' + reviewInfoInnerHtml(id, r) + '</div>' : '') +
     '</article>';
   }
   function reviewListHtml(ids, emptyHtml) {
@@ -642,8 +770,10 @@
           updateTodayList();
           updateStuckList();
           updateDayList();
+          showUndoToast(id, kind);
         });
       });
+      bindUndoButtons(item, id);
       var link = $('.day-link', item);
       if (link) link.addEventListener('click', function () { pendingFocusId = id; });
     });
@@ -738,7 +868,7 @@
       '<div class="actions">' +
         reviewButtonsHtml(id) +
       '</div>' +
-      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + esc(reviewSummaryText(r)) + '</div>' : '') +
+      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + reviewInfoInnerHtml(id, r) + '</div>' : '') +
     '</article>';
   }
 
@@ -826,7 +956,7 @@
       '<div class="actions">' +
         reviewButtonsHtml(unitId) +
       '</div>' +
-      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + esc(reviewSummaryText(r)) + '</div>' : '') +
+      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + reviewInfoInnerHtml(unitId, r) + '</div>' : '') +
     '</article>';
   }
 
