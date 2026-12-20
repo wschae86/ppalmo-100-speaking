@@ -309,14 +309,24 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
   display:inline-flex;align-items:center;gap:4px;
 }
 .study-btn:active{transform:scale(.97)}
-.study-btn.just,.act.spoken-btn.just{animation:studypop .6s ease}
+.study-btn.just,.act.rv.just{animation:studypop .6s ease}
 @keyframes studypop{0%{transform:scale(1)}35%{transform:scale(1.06);box-shadow:0 0 0 6px rgba(22,163,74,.22)}100%{transform:scale(1)}}
 
-/* ---------- 말함(+1) / 듣기 / 강의 타임스탬프 ---------- */
-.act.spoken-btn{border-color:#b7dfc4;background:#eefaf1;color:#166534}
-.act.spoken-btn:active{background:#dff5e4}
-.act.lecture-btn{border-color:#f3c1c0;background:#fff5f5;color:#b42318}
-.act.lecture-btn:active{background:#ffe8e8}
+/* ---------- 누적 복습 3버튼 / 듣기 ---------- */
+.act.rv{flex:1 1 0;justify-content:center;padding:0 10px;font-size:14px;min-width:0}
+.act.rv.rv-recalled{border-color:#b7dfc4;background:#eefaf1;color:#166534}
+.act.rv.rv-recalled.on{background:var(--ok);border-color:var(--ok);color:#fff}
+.act.rv.rv-fuzzy{border-color:#f0d998;background:#fffbea;color:#8a6a00}
+.act.rv.rv-fuzzy.on{background:#eab308;border-color:#eab308;color:#fff}
+.act.rv.rv-stuck{border-color:#f6d7a8;background:#fff8ec;color:#9a5b00}
+.act.rv.rv-stuck.on{background:#f59e0b;border-color:#f59e0b;color:#fff}
+.review-info{
+  margin-top:8px;font-size:12px;font-weight:700;color:#4b5563;
+  background:#f5f7fa;border-radius:10px;padding:6px 10px;line-height:1.45;
+}
+.review-info[data-status="recalled"]{background:var(--ok-bg);color:#166534}
+.review-info[data-status="fuzzy"]{background:#fffbea;color:#8a6a00}
+.review-info[data-status="stuck"]{background:#fff8ec;color:#9a5b00}
 .mini-btn.speaking,.mini-btn.speaking:active{background:#e0f2fe;border-color:#7cc4e8;color:#0a5f92}
 .study-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .study-chip{
@@ -340,26 +350,38 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
 }
 
 
-/* ---------- recall pills (⚡ 바로 생각남 / 🤔 막힘) ---------- */
-.act.recall{border-color:#e3dcc6;background:#fff;color:var(--navy);padding:0 11px;font-size:13px}
-.act.recall.recall-ok{border-color:#cfe6d4;background:#f3fbf5;color:#166534}
-.act.recall.recall-ok.on{background:var(--ok);border-color:var(--ok);color:#fff}
-.act.recall.recall-stuck{border-color:#f6d7a8;background:#fff8ec;color:#9a5b00}
-.act.recall.recall-stuck.on{background:#f59e0b;border-color:#f59e0b;color:#fff}
+/* ---------- 3버튼 누적 복습 pill (⚡ 바로 / 😅 애매 / 🤔 막힘) ---------- */
+.act.rv:active{background:#eef2f7}
 
-/* ---------- home tabs + stuck list ---------- */
+/* ---------- home tabs + today/stuck list ---------- */
 .hero .stuck-overview{margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,.16)}
-.home-tabs{display:flex;gap:8px;margin-top:12px}
+.hero .stuck-overview .stuck-row{margin-top:6px}
+.home-tabs{display:flex;gap:6px;margin-top:12px}
 .home-tabs .htab{
-  flex:1;min-height:var(--tap);border-radius:12px;border:1.5px solid #e3dcc6;background:#fff;
-  font-size:14px;font-weight:800;color:var(--navy);cursor:pointer;padding:0 8px;
-  display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  flex:1 1 0;min-width:0;min-height:var(--tap);border-radius:12px;border:1.5px solid #e3dcc6;background:#fff;
+  font-size:12.5px;font-weight:800;color:var(--navy);cursor:pointer;padding:0 4px;
+  display:inline-flex;align-items:center;justify-content:center;gap:3px;white-space:nowrap;
 }
 .home-tabs .htab:active{transform:scale(.97)}
 .home-tabs .htab.on{background:var(--navy);border-color:var(--navy);color:#fff}
 .home-tabs .htab .cnt{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:99px;background:#fde8c8;color:#8a4b00;font-size:12px;font-weight:800}
 .home-tabs .htab.on .cnt{background:var(--yellow);color:var(--navy)}
 .stuck-intro{margin:12px 2px 0;font-size:13px;color:var(--muted);line-height:1.5}
+.rv-item{
+  background:var(--card);border:1px solid var(--line);border-left:5px solid #eab308;border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:12px;margin-top:10px;
+}
+.rv-item[data-status="recalled"]{border-left-color:var(--ok)}
+.rv-item[data-status="fuzzy"]{border-left-color:#eab308}
+.rv-item[data-status="stuck"]{border-left-color:#f59e0b}
+.rv-item .stuck-top .rv-answer-btn{margin-left:auto;min-height:38px}
+.rv-item .ko{font-size:17px;margin-top:8px}
+.rv-item .rv-actions{margin-top:10px}
+.rv-item .rv-actions .day-link{flex:0 0 auto;text-decoration:none}
+.rv-item .review-info{margin-top:10px}
+.rv-answer{margin-top:8px;background:#fffbeb;border:1px solid #f1e2ad;border-left:5px solid var(--yellow-deep);border-radius:12px;padding:8px 12px}
+.rv-answer .answer-text{margin-top:0}
+.rv-answer .mini-btn{margin-top:8px}
 .stuck-item{
   background:var(--card);border:1px solid var(--line);border-left:5px solid #f59e0b;border-radius:var(--radius);
   box-shadow:var(--shadow);padding:12px;margin-top:10px;

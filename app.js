@@ -6,24 +6,6 @@
   var DAYS = DATA.days;
   var LS_KEY = 'ppalmo100.state.v1';
 
-  // Day 1 강의(JTjMto4y_9Y) 타임스탬프(초). 유튜브 공식 챕터와 자동 자막의
-  // 각 문장 시작 지점을 대조해 카드별로 연결했다.
-  var LECTURE_TIMESTAMPS = {
-    1: {
-      '1-talk': 9,
-      '1-1-0-0': 70,
-      '1-1-0-1': 96,
-      '1-1-0-2': 127,
-      '1-1-0-3': 142,
-      '1-1-0-4': 152,
-      '1-1-0-5': 183,
-      '1-2-0-0': 225,
-      '1-2-0-1': 262,
-      '1-2-0-2': 304,
-      '1-2-0-3': 377
-    }
-  };
-
   /* ---------------- state ---------------- */
   function loadState() {
     try {
@@ -31,15 +13,14 @@
       if (raw) {
         var s = JSON.parse(raw);
         if (s && typeof s === 'object') {
-          s.spoken = s.spoken || {};
           s.customEn = s.customEn || {};
           s.studyLogs = s.studyLogs || {};
-          s.recall = s.recall || {};
+          s.review = s.review || {};
           return s;
         }
       }
     } catch (e) {}
-    return { spoken: {}, customEn: {}, studyLogs: {}, recall: {}, lastDay: null };
+    return { customEn: {}, studyLogs: {}, review: {}, lastDay: null, schema: 2 };
   }
   var state = loadState();
   var saveStateSoon = (function () {
@@ -64,15 +45,6 @@
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
 
-  function fmtTime(sec) {
-    var s = Math.max(0, parseInt(sec, 10) || 0);
-    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-  }
-  function lectureSec(id) {
-    var dayNo = isTalkUnit(id) ? parseInt(id, 10) : (ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10));
-    var map = LECTURE_TIMESTAMPS[dayNo];
-    return map && typeof map[id] === 'number' ? map[id] : null;
-  }
   function speakText(text, btn) {
     text = String(text || '').trim();
     if (!text || !('speechSynthesis' in window) || typeof window.SpeechSynthesisUtterance === 'undefined') return;
@@ -106,6 +78,180 @@
     });
   });
 
+  /* ---------------- 한국 시간(Asia/Seoul) 날짜 · 복습 스케줄 ---------------- */
+  function pad2(n) { return String(n).padStart(2, '0'); }
+  function seoulParts(ms) {
+    // KST(UTC+9)는 서머타임이 없어 UTC+9로 고정해 계산한다.
+    var d = new Date((ms == null ? Date.now() : ms) + 9 * 3600 * 1000);
+    return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate() };
+  }
+  function ymdFromMs(ms) {
+    var p = seoulParts(ms);
+    return p.y + '-' + pad2(p.m) + '-' + pad2(p.d);
+  }
+  function todayStr() { return ymdFromMs(Date.now()); }
+  function parseYmd(s) {
+    var p = String(s || '').split('-');
+    if (p.length !== 3) return NaN;
+    return Date.UTC(+p[0], +p[1] - 1, +p[2]);
+  }
+  function addDays(ymd, days) {
+    var t = parseYmd(ymd);
+    if (isNaN(t)) return ymd;
+    var d = new Date(t + days * 86400000);
+    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+  }
+  function mdLabel(ymd) {
+    var p = String(ymd || '').split('-');
+    return p.length === 3 ? (parseInt(p[1], 10) + '/' + parseInt(p[2], 10)) : '';
+  }
+  function gapForStreak(streak) {
+    // ⚡ 바로 연속 성공 횟수: 1→+1일, 2→+3일, 3→+7일, 4→+14일, 5 이상→+30일
+    if (streak >= 5) return 30;
+    if (streak === 4) return 14;
+    if (streak === 3) return 7;
+    if (streak === 2) return 3;
+    return 1;
+  }
+
+  /* ---------------- 누적 복습 기록 (state.review) ---------------- */
+  // state.review[id] = { totalCount, streak, recalledCount, fuzzyCount, stuckCount,
+  //                      status: 'recalled'|'fuzzy'|'stuck'|'', lastReviewed, nextReview }
+  function emptyReview() {
+    return { totalCount: 0, streak: 0, recalledCount: 0, fuzzyCount: 0, stuckCount: 0, status: '', lastReviewed: '', nextReview: '' };
+  }
+  function normalizeReview(r) {
+    var o = emptyReview();
+    if (r && typeof r === 'object') {
+      ['totalCount', 'streak', 'recalledCount', 'fuzzyCount', 'stuckCount'].forEach(function (k) {
+        o[k] = Math.max(0, parseInt(r[k], 10) || 0);
+      });
+      o.status = (r.status === 'recalled' || r.status === 'fuzzy' || r.status === 'stuck') ? r.status : '';
+      o.lastReviewed = /^\d{4}-\d{2}-\d{2}$/.test(r.lastReviewed || '') ? r.lastReviewed : '';
+      o.nextReview = /^\d{4}-\d{2}-\d{2}$/.test(r.nextReview || '') ? r.nextReview : '';
+    }
+    return o;
+  }
+  function migrateState(s) {
+    var changed = false;
+    var review = {};
+    if (s.review && typeof s.review === 'object') {
+      Object.keys(s.review).forEach(function (id) { review[id] = normalizeReview(s.review[id]); });
+    }
+    if (s.schema !== 2) {
+      // v1 data: state.spoken[id] = {n, last}, state.recall[id] = 'ok' | 'stuck'
+      // (and tolerant aliases spokenCount / memoryState if present)
+      var today = todayStr();
+      function normId(rawId) {
+        var info = ITEM_MAP[rawId];
+        if (info && info.sec && info.sec.type === '대화문') return info.day + '-talk';
+        return rawId;
+      }
+      function isUnitId(id) {
+        if (isTalkUnit(id)) { var n = parseInt(id, 10); return n >= 1 && n <= DAYS.length; }
+        return !!ITEM_MAP[id];
+      }
+      function ensure(id) {
+        if (!review[id]) review[id] = emptyReview();
+        return review[id];
+      }
+      function addSpoken(rawId, n, lastYmd) {
+        n = parseInt(n, 10) || 0;
+        if (n <= 0) return;
+        var id = normId(rawId);
+        if (!isUnitId(id)) return;
+        var r = ensure(id);
+        r.totalCount += n;
+        r.recalledCount += n;
+        if (n > r.streak) r.streak = n;
+        if (lastYmd && (!r.lastReviewed || lastYmd > r.lastReviewed)) r.lastReviewed = lastYmd;
+        if (!r.status) r.status = 'recalled';
+        changed = true;
+      }
+      function addRecall(rawId, v) {
+        var id = normId(rawId);
+        if (!isUnitId(id)) return;
+        var r = ensure(id);
+        if (v === 'stuck') {
+          r.stuckCount += 1;
+          r.totalCount += 1;
+          r.status = 'stuck';
+          r.streak = 0;
+          if (!r.lastReviewed) r.lastReviewed = today;
+          if (!r.nextReview || r.nextReview > today) r.nextReview = today;
+        } else if (v === 'ok' || v === 'recalled') {
+          r.recalledCount += 1;
+          r.totalCount += 1;
+          r.streak += 1;
+          r.status = 'recalled';
+          if (!r.lastReviewed) r.lastReviewed = today;
+          r.nextReview = addDays(r.lastReviewed, gapForStreak(r.streak));
+        } else if (v === 'fuzzy') {
+          r.fuzzyCount += 1;
+          r.totalCount += 1;
+          r.status = 'fuzzy';
+          if (!r.lastReviewed) r.lastReviewed = today;
+          r.nextReview = addDays(r.lastReviewed, 1);
+        }
+        changed = true;
+      }
+      var oldSpoken = s.spoken && typeof s.spoken === 'object' ? s.spoken : {};
+      Object.keys(oldSpoken).forEach(function (rawId) {
+        var x = oldSpoken[rawId];
+        var n = x && typeof x === 'object' ? (x.n != null ? x.n : x.count) : x;
+        var last = x && typeof x === 'object' && x.last ? ymdFromMs(x.last) : '';
+        addSpoken(rawId, n, last);
+      });
+      if (s.spokenCount && typeof s.spokenCount === 'object') {
+        Object.keys(s.spokenCount).forEach(function (rawId) { addSpoken(rawId, s.spokenCount[rawId], ''); });
+      }
+      var oldRecall = s.recall && typeof s.recall === 'object' ? s.recall : {};
+      Object.keys(oldRecall).forEach(function (rawId) { addRecall(rawId, oldRecall[rawId]); });
+      if (s.memoryState && typeof s.memoryState === 'object') {
+        Object.keys(s.memoryState).forEach(function (rawId) {
+          var x = s.memoryState[rawId];
+          if (typeof x === 'string') { addRecall(rawId, x); return; }
+          if (!x || typeof x !== 'object') return;
+          var id = normId(rawId);
+          if (!isUnitId(id)) return;
+          var cur = ensure(id);
+          if (cur.totalCount > 0) return;
+          var nr = normalizeReview(x);
+          if (nr.totalCount > 0) { review[id] = nr; changed = true; }
+        });
+      }
+      // fill missing dates for migrated 'recalled' entries
+      Object.keys(review).forEach(function (id) {
+        var r = review[id];
+        if (r.totalCount > 0 && r.status === 'recalled') {
+          if (r.streak < 1) r.streak = 1;
+          if (r.recalledCount < 1) r.recalledCount = r.totalCount;
+          if (!r.lastReviewed) r.lastReviewed = today;
+          if (!r.nextReview) r.nextReview = addDays(r.lastReviewed, gapForStreak(r.streak));
+        } else if (r.totalCount > 0 && r.status === 'fuzzy') {
+          if (!r.lastReviewed) r.lastReviewed = today;
+          if (!r.nextReview) r.nextReview = addDays(r.lastReviewed, 1);
+        } else if (r.totalCount > 0 && !r.status) {
+          r.status = 'recalled';
+          if (r.streak < 1) r.streak = 1;
+          if (r.recalledCount < 1) r.recalledCount = r.totalCount;
+          if (!r.lastReviewed) r.lastReviewed = today;
+          if (!r.nextReview) r.nextReview = addDays(r.lastReviewed, gapForStreak(r.streak));
+        }
+      });
+      delete s.spoken;
+      delete s.recall;
+      delete s.spokenCount;
+      delete s.memoryState;
+      s.schema = 2;
+      changed = true;
+    }
+    s.review = review;
+    if (changed) { try { localStorage.setItem(LS_KEY, JSON.stringify(s)); } catch (e) {} }
+    return s;
+  }
+  migrateState(state);
+
   // A 대화문 section is ONE study unit (id: `${dayNo}-talk`); DRILL IT / GO FURTHER
   // items stay one unit each (id: `${dayNo}-${si}-${bi}-${ii}`).
   function isTalkUnit(id) { return /-talk$/.test(String(id)); }
@@ -120,13 +266,8 @@
     return out;
   }
   function unitDone(id) {
-    if (isTalkUnit(id)) {
-      if (state.spoken[id] && state.spoken[id].n > 0) return true;
-      // legacy: individual dialogue line ids spoken before the unified card existed
-      var dayNo = parseInt(id, 10);
-      return talkLineIds(dayNo, 0).some(function (lid) { return state.spoken[lid] && state.spoken[lid].n > 0; });
-    }
-    return !!(state.spoken[id] && state.spoken[id].n > 0);
+    var r = state.review[id];
+    return !!(r && r.totalCount > 0);
   }
   function dayIds(dayNo) {
     var out = [];
@@ -154,11 +295,7 @@
   }
 
   /* ---------------- study logs (Day-level 공부 기록) ---------------- */
-  // state.studyLogs[dayNo] = ['2026-12-19', ...] — one entry per "+1" tap, local date
-  function todayStr() {
-    var d = new Date();
-    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-  }
+  // state.studyLogs[dayNo] = ['2026-12-19', ...] — one entry per "+1" tap, KST date
   function studyDateLabel(s) {
     var p = String(s || '').split('-');
     return p.length === 3 ? p[1] + '.' + p[2] : String(s || '');
@@ -260,36 +397,101 @@
     return getLineTarget(id);
   }
 
-  /* ---------------- cards UI ---------------- */
-  function updateSpokenUI(id, card) {
-    var sp = state.spoken[id];
-    var flag = $('.spoken-flag', card);
-    if (sp && sp.n > 0) {
-      card.classList.add('spoken');
-      if (!flag) {
-        flag = document.createElement('span');
-        flag.className = 'spoken-flag';
+  /* ---------------- cards UI · 3버튼 누적 복습 (⚡ 바로 / 😅 애매 / 🤔 막힘) ---------------- */
+  function reviewButtonsHtml(id) {
+    var r = state.review[id];
+    var st = r && r.totalCount > 0 ? r.status : '';
+    function btn(kind, cls, label) {
+      var on = st === kind;
+      return '<button class="act rv rv-' + cls + (on ? ' on' : '') + '" type="button" data-rv="' + kind + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + label + '</button>';
+    }
+    return btn('recalled', 'recalled', '⚡ 바로') + btn('fuzzy', 'fuzzy', '😅 애매') + btn('stuck', 'stuck', '🤔 막힘');
+  }
+  function reviewSummaryText(r) {
+    return '총 ' + r.totalCount + '회 (⚡' + r.recalledCount + ' · 😅' + r.fuzzyCount + ' · 🤔' + r.stuckCount + ') · 최근 ' + mdLabel(r.lastReviewed) + ' · 다음 ' + mdLabel(r.nextReview);
+  }
+  function applyReview(id, kind, dayOverride) {
+    var today = dayOverride || todayStr();
+    var r = state.review[id] ? normalizeReview(state.review[id]) : emptyReview();
+    r.totalCount += 1;
+    r.lastReviewed = today;
+    if (kind === 'recalled') {
+      r.streak += 1;
+      r.recalledCount += 1;
+      r.status = 'recalled';
+      r.nextReview = addDays(today, gapForStreak(r.streak));
+    } else if (kind === 'fuzzy') {
+      // 😅 애매: 연속 성공 횟수(streak)는 유지하고 내일 다시 봅니다.
+      r.fuzzyCount += 1;
+      r.status = 'fuzzy';
+      r.nextReview = addDays(today, 1);
+    } else if (kind === 'stuck') {
+      // 🤔 막힘: 연속 성공 횟수를 0으로 리셋하고 내일 다시 봅니다.
+      r.streak = 0;
+      r.stuckCount += 1;
+      r.status = 'stuck';
+      r.nextReview = addDays(today, 1);
+    } else {
+      return null;
+    }
+    state.review[id] = r;
+    saveStateNow();
+    return r;
+  }
+  function updateCardReviewUI(id, card) {
+    var r = state.review[id];
+    var on = !!(r && r.totalCount > 0);
+    var st = on ? r.status : '';
+    $all('.rv', card).forEach(function (b) {
+      var sel = b.getAttribute('data-rv') === st;
+      b.classList.toggle('on', sel);
+      b.setAttribute('aria-pressed', sel ? 'true' : 'false');
+    });
+    card.classList.toggle('spoken', on);
+    var info = $('.review-info', card);
+    if (on) {
+      if (!info) {
+        info = document.createElement('div');
+        info.className = 'review-info';
         var actions = $('.actions', card);
-        actions.parentNode.insertBefore(flag, actions.nextSibling);
+        if (actions && actions.parentNode) actions.parentNode.insertBefore(info, actions.nextSibling);
       }
-      flag.textContent = '✅ 말해봄' + (sp.n > 1 ? ' ×' + sp.n : '');
-    } else if (flag) {
-      flag.remove();
+      info.textContent = reviewSummaryText(r);
+      info.setAttribute('data-status', st || '');
+    } else if (info) {
+      info.remove();
     }
   }
-
-  function markSpoken(id) {
-    var prev = state.spoken[id] || {};
-    state.spoken[id] = {
-      n: (prev.n || 0) + 1,
-      last: Date.now()
-    };
-    saveStateNow();
-    var card = document.getElementById('card-' + id);
-    if (card) updateSpokenUI(id, card);
-    var dayNo = isTalkUnit(id) ? parseInt(id, 10) : (ITEM_MAP[id] ? ITEM_MAP[id].day : parseInt(id, 10));
-    if (dayNo) updateDayProgressUI(dayNo);
+  function revealCardAnswer(id, card) {
+    if (!card) return;
+    if (card.classList.contains('talk-card')) {
+      if (!allTalkRevealed(card)) toggleAllTalkAnswers(card);
+      return;
+    }
+    var rb = $('.reveal-btn', card);
+    if (rb && rb.getAttribute('aria-pressed') !== 'true') toggleReveal(id, card);
+  }
+  function handleReviewAction(id, kind, card) {
+    var r = applyReview(id, kind);
+    if (!r) return;
+    if (card) {
+      updateCardReviewUI(id, card);
+      if (kind !== 'recalled') revealCardAnswer(id, card);
+      var dayNo = idDayNo(id);
+      if (dayNo) updateDayProgressUI(dayNo);
+    }
     updateOverallProgressUI();
+  }
+  function bindReviewButtons(card, id) {
+    $all('.rv', card).forEach(function (b) {
+      b.addEventListener('click', function () {
+        handleReviewAction(id, b.getAttribute('data-rv'), card);
+        b.classList.remove('just');
+        void b.offsetWidth;
+        b.classList.add('just');
+        setTimeout(function () { b.classList.remove('just'); }, 600);
+      });
+    });
   }
 
   function updateOverallProgressUI() {
@@ -349,38 +551,6 @@
     if (on) renderAnswerText(id, card);
   }
 
-  /* ---------------- recall (⚡ 바로 생각남 / 🤔 막힘) ---------------- */
-  function recallButtonsHtml(id) {
-    var v = state.recall[id] || '';
-    return '<button class="act recall recall-ok' + (v === 'ok' ? ' on' : '') + '" type="button" data-recall="ok" aria-pressed="' + (v === 'ok' ? 'true' : 'false') + '">⚡ 바로 생각남</button>' +
-      '<button class="act recall recall-stuck' + (v === 'stuck' ? ' on' : '') + '" type="button" data-recall="stuck" aria-pressed="' + (v === 'stuck' ? 'true' : 'false') + '">🤔 막힘</button>';
-  }
-  function syncRecallUI(id, card) {
-    var v = state.recall[id] || '';
-    $all('.recall', card).forEach(function (b) {
-      var on = v === b.getAttribute('data-recall');
-      b.classList.toggle('on', on);
-      b.setAttribute('aria-pressed', on ? 'true' : 'false');
-    });
-  }
-  function toggleRecall(id, val, card) {
-    if (state.recall[id] === val) delete state.recall[id];
-    else state.recall[id] = val;
-    saveStateNow();
-    if (card) syncRecallUI(id, card);
-  }
-  function bindRecallButtons(id, card) {
-    $all('.recall', card).forEach(function (b) {
-      b.addEventListener('click', function () { toggleRecall(id, b.getAttribute('data-recall'), card); });
-    });
-  }
-  function stuckIds() {
-    var out = [];
-    DAYS.forEach(function (day) {
-      dayIds(day.day).forEach(function (id) { if (state.recall[id] === 'stuck') out.push(id); });
-    });
-    return out;
-  }
   function idDayNo(id) {
     if (isTalkUnit(id)) return parseInt(id, 10);
     var inf = ITEM_MAP[id];
@@ -397,70 +567,106 @@
     var inf = ITEM_MAP[id];
     return inf ? inf.item.ko : '';
   }
-  function stuckListHtml(ids) {
-    if (!ids.length) {
-      return '<div class="empty-state">아직 막힌 문장이 없어요.<br>Day에서 문장을 말해 보다가 <b>🤔 막힘</b>을 눌러 두면 여기에 모여요.</div>';
-    }
-    return ids.map(function (id) {
-      var dayNo = idDayNo(id);
-      var day = DAYS[dayNo - 1];
-      var t = getTarget(id);
-      var ko = idPromptKo(id);
-      return '<article class="stuck-item" data-id="' + esc(id) + '">' +
-        '<div class="stuck-top">' +
-          '<a class="day-badge" href="#/day/' + dayNo + '">DAY ' + String(dayNo).padStart(3, '0') + '</a>' +
-          '<span class="stuck-daytitle">' + esc(day ? day.title : '') + (isTalkUnit(id) ? ' · 💬 대화문' : '') + '</span>' +
-        '</div>' +
-        '<p class="ko">' + esc(ko) + '</p>' +
-        '<div class="stuck-answer" hidden>' +
-          (t ? '<div class="answer-text">' + esc(t.text) + '</div><button class="mini-btn stuck-speak-btn" type="button">🔊 듣기</button>' : '<div class="answer-text empty">아직 정답 문장이 없어요. Day에서 ✏️로 직접 적어 보세요.</div>') +
-        '</div>' +
-        '<div class="stuck-actions">' +
-          '<a class="act day-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">👉 해당 Day로</a>' +
-          '<button class="act spoken-btn stuck-spoken-btn" type="button">✅ 말함 (+1)</button>' +
-          '<button class="act resolved-btn" type="button">⚡ 해결됨</button>' +
-          '<button class="act stuck-answer-btn" type="button" aria-pressed="false">💡 정답 보기</button>' +
-        '</div>' +
-      '</article>';
-    }).join('');
+  function todayReviewIds() {
+    var today = todayStr();
+    var out = [];
+    DAYS.forEach(function (day) {
+      dayIds(day.day).forEach(function (id) {
+        var r = state.review[id];
+        if (r && r.totalCount > 0 && r.nextReview && r.nextReview <= today) out.push(id);
+      });
+    });
+    return out;
   }
-  function bindStuckList(root) {
-    $all('.stuck-item', root).forEach(function (item) {
+  function stuckIds() {
+    var out = [];
+    DAYS.forEach(function (day) {
+      dayIds(day.day).forEach(function (id) {
+        var r = state.review[id];
+        if (r && r.status === 'stuck') out.push(id);
+      });
+    });
+    return out;
+  }
+  function reviewItemHtml(id) {
+    var dayNo = idDayNo(id);
+    var day = DAYS[dayNo - 1];
+    var t = getTarget(id);
+    var ko = idPromptKo(id);
+    var r = state.review[id];
+    return '<article class="rv-item" data-id="' + esc(id) + '" data-day="' + dayNo + '" data-status="' + esc(r ? r.status : '') + '">' +
+      '<div class="stuck-top">' +
+        '<a class="day-badge" href="#/day/' + dayNo + '">DAY ' + String(dayNo).padStart(3, '0') + '</a>' +
+        '<span class="stuck-daytitle">' + esc(day ? day.title : '') + (isTalkUnit(id) ? ' · 💬 대화문' : '') + '</span>' +
+        '<button class="mini-btn rv-answer-btn" type="button" aria-pressed="false">💡 정답 보기</button>' +
+      '</div>' +
+      '<p class="ko">' + esc(ko) + '</p>' +
+      '<div class="rv-answer" hidden>' +
+        (t ? '<div class="answer-text">' + esc(t.text) + '</div><button class="mini-btn rv-speak-btn" type="button">🔊 듣기</button>' : '<div class="answer-text empty">아직 정답 문장이 없어요. Day에서 ✏️로 직접 적어 보세요.</div>') +
+      '</div>' +
+      '<div class="stuck-actions rv-actions">' +
+        '<a class="act day-link" href="#/day/' + dayNo + '" data-focus-id="' + esc(id) + '">👉 해당 Day로</a>' +
+        reviewButtonsHtml(id) +
+      '</div>' +
+      '<div class="review-info" data-status="' + esc(r ? r.status : '') + '">' + esc(r ? reviewSummaryText(r) : '') + '</div>' +
+    '</article>';
+  }
+  function reviewListHtml(ids, emptyHtml) {
+    if (!ids.length) return '<div class="empty-state">' + emptyHtml + '</div>';
+    return ids.map(reviewItemHtml).join('');
+  }
+  function bindReviewList(root) {
+    $all('.rv-item', root).forEach(function (item) {
       var id = item.getAttribute('data-id');
-      var ab = $('.stuck-answer-btn', item);
-      var ans = $('.stuck-answer', item);
-      ab.addEventListener('click', function () {
-        var on = ans.hidden;
+      var ab = $('.rv-answer-btn', item);
+      var ans = $('.rv-answer', item);
+      function setOpen(on) {
+        if (!ab || !ans) return;
         ans.hidden = !on;
         ab.setAttribute('aria-pressed', on ? 'true' : 'false');
         ab.textContent = on ? '💡 정답 숨기기' : '💡 정답 보기';
-      });
-      var sb = $('.stuck-speak-btn', item);
+      }
+      if (ab) ab.addEventListener('click', function () { setOpen(ans.hidden); });
+      var sb = $('.rv-speak-btn', item);
       if (sb) sb.addEventListener('click', function () {
         var t = getTarget(id);
         if (t) speakText(t.text, sb);
       });
-      var spb = $('.stuck-spoken-btn', item);
-      spb.addEventListener('click', function () {
-        markSpoken(id);
-        spb.classList.remove('just');
-        void spb.offsetWidth;
-        spb.classList.add('just');
-        setTimeout(function () { spb.classList.remove('just'); }, 650);
-      });
-      $('.resolved-btn', item).addEventListener('click', function () {
-        delete state.recall[id];
-        saveStateNow();
-        updateStuckList();
+      $all('.rv', item).forEach(function (b) {
+        b.addEventListener('click', function () {
+          var kind = b.getAttribute('data-rv');
+          var r = applyReview(id, kind);
+          if (!r) return;
+          if (kind !== 'recalled') setOpen(true);
+          updateOverallProgressUI();
+          updateTodayList();
+          updateStuckList();
+          updateDayList();
+        });
       });
       var link = $('.day-link', item);
       if (link) link.addEventListener('click', function () { pendingFocusId = id; });
     });
   }
+  function updateTodayList() {
+    var ids = todayReviewIds();
+    var list = document.getElementById('todayList');
+    if (list) {
+      list.innerHTML = reviewListHtml(ids, '오늘 복습할 문장이 없어요.<br>Day에서 문장을 연습하고 <b>⚡ 바로 · 😅 애매 · 🤔 막힘</b>을 누르면 다음 복습일이 정해져요.');
+      bindReviewList(list);
+    }
+    var c1 = document.getElementById('todayTabCount');
+    if (c1) c1.textContent = String(ids.length);
+    var c2 = document.getElementById('heroTodayCount');
+    if (c2) c2.textContent = String(ids.length);
+  }
   function updateStuckList() {
     var ids = stuckIds();
     var list = document.getElementById('stuckList');
-    if (list) { list.innerHTML = stuckListHtml(ids); bindStuckList(list); }
+    if (list) {
+      list.innerHTML = reviewListHtml(ids, '아직 막힌 문장이 없어요.<br>Day에서 문장을 말해 보다가 <b>🤔 막힘</b>을 눌러 두면 여기에 모여요.');
+      bindReviewList(list);
+    }
     var c1 = document.getElementById('stuckTabCount');
     if (c1) c1.textContent = String(ids.length);
     var c2 = document.getElementById('heroStuckCount');
@@ -474,8 +680,7 @@
       return '<div class="video-box"><details id="videoDetails" data-video="' + esc(day.video) + '" data-watch="' + esc(watch) + '">' +
         '<summary>🎬 오늘의 강의 영상 보기 <span class="chev">▶</span></summary>' +
         '<div class="ratio" id="videoRatio"></div>' +
-        '<div class="video-links"><a href="' + esc(watch) + '" target="_blank" rel="noopener">YouTube에서 열기 ↗</a>' +
-        '<a id="videoStartLink" href="#" target="_blank" rel="noopener" hidden></a></div>' +
+        '<div class="video-links"><a href="' + esc(watch) + '" target="_blank" rel="noopener">YouTube에서 열기 ↗</a></div>' +
         '</details></div>';
     }
     var q = '빨모쌤의 영어회화 기초표현 100 Day ' + String(day.day).padStart(3, '0');
@@ -484,7 +689,7 @@
       '<span class="red">▶</span><span>YouTube에서 Day ' + String(day.day).padStart(3, '0') + ' 영상 찾기<small>아직 영상이 등록되지 않았다면 유튜브 검색으로 찾아보세요</small></span></a></div>';
   }
 
-  function loadLectureFrame(sec) {
+  function loadLectureFrame() {
     var vd = document.getElementById('videoDetails');
     var ratio = document.getElementById('videoRatio');
     if (!vd || !ratio) return;
@@ -500,50 +705,8 @@
       ratio.appendChild(frame);
     }
     var src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(video) + '?rel=0';
-    if (sec !== null && sec !== undefined && sec !== '') src += '&start=' + encodeURIComponent(sec) + '&autoplay=1';
     frame.src = src;
     vd.dataset.loaded = '1';
-  }
-
-  function openLecture(sec) {
-    var vd = document.getElementById('videoDetails');
-    if (!vd) return;
-    sec = parseInt(sec, 10) || 0;
-    var watch = vd.getAttribute('data-watch');
-    var startLink = document.getElementById('videoStartLink');
-    if (startLink) {
-      startLink.href = watch + '&t=' + sec + 's';
-      startLink.textContent = 'YouTube에서 ' + fmtTime(sec) + '부터 열기 ↗';
-      startLink.hidden = false;
-    }
-    vd.open = true;
-    loadLectureFrame(sec);
-    setTimeout(function () {
-      var y = vd.getBoundingClientRect().top + (window.pageYOffset || document.documentElement.scrollTop || 0) - 76;
-      try { window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' }); }
-      catch (e) { window.scrollTo(0, Math.max(0, y)); }
-    }, 50);
-  }
-
-  function lectureButtonHtml(id) {
-    var sec = lectureSec(id);
-    if (sec === null) return '';
-    return '<button class="act lecture-btn" type="button" data-sec="' + sec + '" aria-label="강의 ' + fmtTime(sec) + '부터 보기">▶ 강의 (' + fmtTime(sec) + ')</button>';
-  }
-
-  function bindSpokenAndLecture(card, id) {
-    var sb = $('.spoken-btn', card);
-    if (sb) sb.addEventListener('click', function () {
-      markSpoken(id);
-      sb.classList.remove('just');
-      void sb.offsetWidth;
-      sb.classList.add('just');
-      setTimeout(function () { sb.classList.remove('just'); }, 650);
-    });
-    var lb = $('.lecture-btn', card);
-    if (lb) lb.addEventListener('click', function () {
-      openLecture(lb.getAttribute('data-sec'));
-    });
   }
 
   function cardHtml(info) {
@@ -552,8 +715,9 @@
     if (b.kind === 'sp') badgeHtml = '<span class="badge sp-' + esc(b.text) + '">' + esc(b.text) + '</span>';
     else if (b.kind === 'num') badgeHtml = '<span class="badge num">' + esc(b.text) + '</span>';
     else badgeHtml = '<span class="badge dot">•</span>';
-    var sp = state.spoken[id];
-    return '<article class="card' + (sp && sp.n > 0 ? ' spoken' : '') + '" id="card-' + id + '" data-id="' + id + '">' +
+    var r = state.review[id];
+    var practiced = !!(r && r.totalCount > 0);
+    return '<article class="card' + (practiced ? ' spoken' : '') + '" id="card-' + id + '" data-id="' + id + '">' +
       '<div class="card-top">' + badgeHtml +
         '<p class="ko">' + esc(it.ko) + '</p>' +
         '<button class="reveal-btn" type="button" aria-label="정답 보기" aria-pressed="false">💡</button>' +
@@ -572,11 +736,9 @@
         '</div>' +
       '</div>' +
       '<div class="actions">' +
-        '<button class="act spoken-btn" type="button">✅ 말함 (+1)</button>' +
-        recallButtonsHtml(id) +
-        lectureButtonHtml(id) +
+        reviewButtonsHtml(id) +
       '</div>' +
-      (sp && sp.n > 0 ? '<span class="spoken-flag">✅ 말해봄' + (sp.n > 1 ? ' ×' + sp.n : '') + '</span>' : '') +
+      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + esc(reviewSummaryText(r)) + '</div>' : '') +
     '</article>';
   }
 
@@ -617,20 +779,16 @@
       if (t) speakText(t.text, spb);
     });
 
-    bindRecallButtons(id, card);
-    bindSpokenAndLecture(card, id);
+    bindReviewButtons(card, id);
+    updateCardReviewUI(id, card);
     renderAnswerText(id, card);
   }
 
   /* ---------------- unified 대화문 card ---------------- */
   function talkCardHtml(day, dayNo, si, sec) {
     var unitId = dayNo + '-talk';
-    var unitN = (state.spoken[unitId] && state.spoken[unitId].n) || 0;
-    var legacyN = talkLineIds(dayNo, si).reduce(function (s, lid) {
-      var x = state.spoken[lid];
-      return s + (x && x.n ? x.n : 0);
-    }, 0);
-    var totalN = unitN + legacyN;
+    var r = state.review[unitId];
+    var practiced = !!(r && r.totalCount > 0);
     var linesHtml = '';
     sec.subs.forEach(function (sub, bi) {
       if (sub.label) linesHtml += '<div class="sub-label">' + esc(sub.label) + '</div>';
@@ -659,18 +817,16 @@
         '</div>';
       });
     });
-    return '<article class="card talk-card' + (totalN > 0 ? ' spoken' : '') + '" id="card-' + unitId + '" data-id="' + unitId + '" data-kind="talk" data-day="' + dayNo + '" data-si="' + si + '">' +
+    return '<article class="card talk-card' + (practiced ? ' spoken' : '') + '" id="card-' + unitId + '" data-id="' + unitId + '" data-kind="talk" data-day="' + dayNo + '" data-si="' + si + '">' +
       '<div class="talk-head">' +
         '<span class="talk-title">💬 대화문 <small>A/B 전체를 한 번에 연습</small></span>' +
         '<button type="button" class="mini-btn talk-all-btn" aria-pressed="false">전체 정답 보기</button>' +
       '</div>' +
       '<div class="talk-lines">' + linesHtml + '</div>' +
       '<div class="actions">' +
-        '<button class="act spoken-btn" type="button">✅ 말함 (+1)</button>' +
-        recallButtonsHtml(unitId) +
-        lectureButtonHtml(unitId) +
+        reviewButtonsHtml(unitId) +
       '</div>' +
-      (totalN > 0 ? '<span class="spoken-flag">✅ 말해봄' + (totalN > 1 ? ' ×' + totalN : '') + '</span>' : '') +
+      (practiced ? '<div class="review-info" data-status="' + esc(r.status) + '">' + esc(reviewSummaryText(r)) + '</div>' : '') +
     '</article>';
   }
 
@@ -774,8 +930,8 @@
     });
 
     $('.talk-all-btn', card).addEventListener('click', function () { toggleAllTalkAnswers(card); });
-    bindRecallButtons(id, card);
-    bindSpokenAndLecture(card, id);
+    bindReviewButtons(card, id);
+    updateCardReviewUI(id, card);
   }
 
   function renderDay(dayNo) {
@@ -830,13 +986,13 @@
       '</section>' +
       videoHtml(day) +
       secHtml + nav +
-      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. ✅ 말함 (+1)을 누르면 말한 횟수와 진행률이 올라가요.<br>🔊 듣기로 영어 발음을 들을 수 있어요. ⚡ 바로 생각남 / 🤔 막힘을 눌러 두면 첫 페이지에서 막힌 문장만 모아 볼 수 있어요.</p>';
+      '<p class="footnote">정답 문장은 💡 버튼을 누를 때만 보여요. ⚡ 바로 · 😅 애매 · 🤔 막힘으로 기억 정도를 남기면 다음 복습일이 정해져요.<br>🔊 듣기로 영어 발음을 들을 수 있어요. 🤔 막힘으로 표시한 문장은 첫 페이지 “🤔 막혔던 문장”에서 모아 볼 수 있어요.</p>';
 
     // lazy-load the youtube iframe when opened manually
     var vd = document.getElementById('videoDetails');
     if (vd) {
       vd.addEventListener('toggle', function () {
-        if (vd.open && !vd.dataset.loaded) loadLectureFrame(null);
+        if (vd.open && !vd.dataset.loaded) loadLectureFrame();
       });
     }
 
@@ -865,7 +1021,7 @@
   /* ---------------- rendering: home ---------------- */
   var searchQuery = '';
   var studyFilter = 'all'; // all | studied | unstudied
-  var homeTab = 'all';     // all | stuck
+  var homeTab = 'all';     // all | today | stuck
   var pendingFocusId = null;
   function renderHome() {
     var top = document.getElementById('topbar');
@@ -875,6 +1031,7 @@
     var pct = o.total ? Math.round(100 * o.done / o.total) : 0;
     var st = studyStats();
     var spct = DAYS.length ? Math.round(100 * st.days / DAYS.length) : 0;
+    var todayCount = todayReviewIds().length;
     var stuckCount = stuckIds().length;
     var recentHtml = '';
     if (state.lastDay) {
@@ -895,14 +1052,18 @@
         '<div class="bar"><i id="overallProgBar" style="width:' + pct + '%"></i></div></div>' +
         '<div class="overall study-overview"><div class="overall-row"><span>📚 공부한 Day</span><span>' + st.days + ' / ' + DAYS.length + ' · 총 ' + st.total + '회</span></div>' +
         '<div class="bar study-bar"><i style="width:' + spct + '%"></i></div></div>' +
-        '<div class="overall stuck-overview"><div class="overall-row"><span>🤔 막혔던 문장</span><span><span id="heroStuckCount">' + stuckCount + '</span>개</span></div></div>' +
+        '<div class="overall stuck-overview">' +
+          '<div class="overall-row"><span>🔥 오늘 복습</span><span><span id="heroTodayCount">' + todayCount + '</span>개</span></div>' +
+          '<div class="overall-row stuck-row"><span>🤔 막혔던 문장</span><span><span id="heroStuckCount">' + stuckCount + '</span>개</span></div>' +
+        '</div>' +
       '</section>' +
       recentHtml +
       '<div class="home-tabs" role="tablist" aria-label="홈 보기 전환">' +
-        '<button type="button" class="htab' + (homeTab === 'all' ? ' on' : '') + '" data-tab="all" role="tab" aria-pressed="' + (homeTab === 'all' ? 'true' : 'false') + '">📚 전체 100일</button>' +
-        '<button type="button" class="htab' + (homeTab === 'stuck' ? ' on' : '') + '" data-tab="stuck" role="tab" aria-pressed="' + (homeTab === 'stuck' ? 'true' : 'false') + '">🤔 막혔던 문장 <span class="cnt" id="stuckTabCount">' + stuckCount + '</span></button>' +
+        '<button type="button" class="htab' + (homeTab === 'all' ? ' on' : '') + '" data-tab="all" role="tab" aria-pressed="' + (homeTab === 'all' ? 'true' : 'false') + '">📚 전체 Day</button>' +
+        '<button type="button" class="htab' + (homeTab === 'today' ? ' on' : '') + '" data-tab="today" role="tab" aria-pressed="' + (homeTab === 'today' ? 'true' : 'false') + '">🔥 오늘 복습 (<span class="cnt" id="todayTabCount">' + todayCount + '</span>)</button>' +
+        '<button type="button" class="htab' + (homeTab === 'stuck' ? ' on' : '') + '" data-tab="stuck" role="tab" aria-pressed="' + (homeTab === 'stuck' ? 'true' : 'false') + '">🤔 막혔던 문장 (<span class="cnt" id="stuckTabCount">' + stuckCount + '</span>)</button>' +
       '</div>' +
-      '<div id="homeAllTab"' + (homeTab === 'stuck' ? ' hidden' : '') + '>' +
+      '<div id="homeAllTab"' + (homeTab === 'all' ? '' : ' hidden') + '>' +
         '<div class="search-wrap"><span class="ic">🔎</span><input id="searchInput" type="search" inputmode="search" enterkeyhint="search" placeholder="Day 번호 · 제목 · 문장 검색 (예: 방금, 12, 추천)" value="' + esc(searchQuery) + '" aria-label="Day 검색"></div>' +
         '<div class="study-filter" role="group" aria-label="공부 여부로 거르기">' +
           '<button type="button" class="fbtn' + (studyFilter === 'all' ? ' on' : '') + '" data-filter="all" aria-pressed="' + (studyFilter === 'all' ? 'true' : 'false') + '">전체</button>' +
@@ -912,8 +1073,12 @@
         '<div class="search-info" id="searchInfo"></div>' +
         '<div class="day-grid" id="dayGrid"></div>' +
       '</div>' +
+      '<div id="homeTodayTab"' + (homeTab === 'today' ? '' : ' hidden') + '>' +
+        '<p class="stuck-intro">오늘 복습할 차례인 문장만 모았어요(다음 복습일이 오늘이거나 지난 문장). <b>⚡ 바로 · 😅 애매 · 🤔 막힘</b> 중 하나를 누르면 다음 복습일이 내일 이후로 잡혀 오늘 목록에서 빠져요.</p>' +
+        '<div id="todayList"></div>' +
+      '</div>' +
       '<div id="homeStuckTab"' + (homeTab === 'stuck' ? '' : ' hidden') + '>' +
-        '<p class="stuck-intro">Day 1~100에서 <b>🤔 막힘</b>으로 표시한 문장만 모았어요. 💡로 정답을 확인하고, 외워지면 <b>⚡ 해결됨</b>을 눌러 목록에서 빼 보세요.</p>' +
+        '<p class="stuck-intro">Day 1~100에서 최근 상태가 <b>🤔 막힘</b>인 문장만 모았어요. 💡로 정답을 확인하고, 외워지면 <b>⚡ 바로</b>를 눌러 목록에서 빼 보세요.</p>' +
         '<div id="stuckList"></div>' +
       '</div>';
 
@@ -942,12 +1107,15 @@
           x.setAttribute('aria-pressed', on ? 'true' : 'false');
         });
         var allPane = document.getElementById('homeAllTab');
+        var todayPane = document.getElementById('homeTodayTab');
         var stuckPane = document.getElementById('homeStuckTab');
         if (allPane) allPane.hidden = homeTab !== 'all';
+        if (todayPane) todayPane.hidden = homeTab !== 'today';
         if (stuckPane) stuckPane.hidden = homeTab !== 'stuck';
       });
     });
     updateDayList();
+    updateTodayList();
     updateStuckList();
   }
 
