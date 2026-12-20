@@ -428,3 +428,28 @@ main{max-width:760px;margin:0 auto;padding:12px 12px 8px}
 .stuck-answer .mini-btn{margin-top:8px}
 .card.flash{animation:flashcard 1.8s ease}
 @keyframes flashcard{0%{box-shadow:0 0 0 0 rgba(245,158,11,.55)}35%{box-shadow:0 0 0 8px rgba(245,158,11,.28)}100%{box-shadow:var(--shadow)}}
+
+/* ---------- 공부 기록 백업 (저장 · 불러오기) ---------- */
+.backup-box{
+  margin-top:12px;background:#fff;border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:10px 12px 11px;
+}
+.backup-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.backup-title{font-size:14px;font-weight:900;color:var(--navy);letter-spacing:-.1px}
+.backup-note{font-size:12px;color:var(--muted);line-height:1.4}
+.backup-actions{display:flex;gap:8px;margin-top:8px}
+.backup-btn{
+  flex:1 1 0;min-width:0;min-height:var(--tap);border-radius:12px;border:1.5px solid #cdd7e3;
+  background:#f7fafc;color:var(--navy);font-size:14px;font-weight:800;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 8px;white-space:nowrap;
+  transition:transform .08s ease;
+}
+.backup-btn:active{transform:scale(.97);background:#eef2f7}
+.backup-btn.save{border-color:#b7dfc4;background:#eefaf1;color:#166534}
+.backup-btn.load{border-color:#b9dcf1;background:#f1f9fe;color:#0a5f92}
+.backup-file{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);border:0;opacity:0}
+.backup-status{margin-top:8px;font-size:12.5px;font-weight:700;line-height:1.45;color:var(--muted)}
+.backup-status:empty{display:none}
+.backup-status.ok{color:#166534;background:var(--ok-bg);border-radius:10px;padding:7px 10px}
+.backup-status.err{color:var(--bad);background:var(--bad-bg);border-radius:10px;padding:7px 10px}
+.backup-status.info{color:#0a5f92;background:#eaf5fb;border-radius:10px;padding:7px 10px}

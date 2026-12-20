@@ -6,6 +6,9 @@
   var DAYS = DATA.days;
   var LS_KEY = 'ppalmo100.state.v1';
   var UNDO_MAX = 20;
+  var BACKUP_APP = 'ppalmo-100-speaking';
+  var BACKUP_VERSION = 1;
+  var BACKUP_MAX_BYTES = 5 * 1024 * 1024;
 
   /* ---------------- state ---------------- */
   function loadState() {
@@ -44,7 +47,7 @@
     };
   })();
   function saveStateNow() {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); return true; } catch (e) { return false; }
   }
 
   /* ---------------- helpers ---------------- */
@@ -1188,6 +1191,15 @@
         '</div>' +
       '</section>' +
       recentHtml +
+      '<section class="backup-box" id="backupBox" aria-label="공부 기록 백업">' +
+        '<div class="backup-head"><span class="backup-title">💾 공부 기록 백업</span><span class="backup-note">이 기기에만 있는 기록을 파일로 보관하거나 되살려요</span></div>' +
+        '<div class="backup-actions">' +
+          '<button type="button" class="backup-btn save" id="backupSaveBtn">💾 백업 저장</button>' +
+          '<button type="button" class="backup-btn load" id="backupLoadBtn">📂 백업 불러오기</button>' +
+        '</div>' +
+        '<input type="file" id="backupFileInput" class="backup-file" accept=".json,application/json" tabindex="-1" aria-hidden="true">' +
+        '<div class="backup-status" id="backupStatus" role="status" aria-live="polite"></div>' +
+      '</section>' +
       '<div class="home-tabs" role="tablist" aria-label="홈 보기 전환">' +
         '<button type="button" class="htab' + (homeTab === 'all' ? ' on' : '') + '" data-tab="all" role="tab" aria-pressed="' + (homeTab === 'all' ? 'true' : 'false') + '">📚 전체 Day</button>' +
         '<button type="button" class="htab' + (homeTab === 'today' ? ' on' : '') + '" data-tab="today" role="tab" aria-pressed="' + (homeTab === 'today' ? 'true' : 'false') + '">🔥 오늘 복습 (<span class="cnt" id="todayTabCount">' + todayCount + '</span>)</button>' +
@@ -1217,6 +1229,12 @@
       searchQuery = input.value;
       updateDayList();
     });
+    var bsBtn = document.getElementById('backupSaveBtn');
+    if (bsBtn) bsBtn.addEventListener('click', exportBackup);
+    var blBtn = document.getElementById('backupLoadBtn');
+    var bfInput = document.getElementById('backupFileInput');
+    if (blBtn && bfInput) blBtn.addEventListener('click', function () { bfInput.click(); });
+    if (bfInput) bfInput.addEventListener('change', function () { handleBackupFile(bfInput); });
     $all('.fbtn', app).forEach(function (b) {
       b.addEventListener('click', function () {
         studyFilter = b.getAttribute('data-filter') || 'all';
@@ -1247,6 +1265,7 @@
     updateDayList();
     updateTodayList();
     updateStuckList();
+    renderBackupStatus();
   }
 
   function updateDayList() {
@@ -1301,6 +1320,215 @@
     info.textContent = q ? ('검색 결과 ' + shown + '일') :
       (studyFilter === 'studied' ? '✓ 공부한 Day ' + shown + '일' : studyFilter === 'unstudied' ? '미학습 Day ' + shown + '일' : '전체 ' + shown + '일') +
       ' · 문장을 누르면 정답을 볼 수 있어요';
+  }
+
+  /* ---------------- 공부 기록 백업 (파일 저장 · 불러오기) ---------------- */
+  // localStorage(ppalmo100.state.v1)의 state 전체를 JSON 파일로 저장·복원한다.
+  // 백업 파일 형식: { app, schemaVersion, exportedAt(KST ISO), stateSchema, counts, state }
+  var backupStatus = null;
+  function kstIsoNow(ms) {
+    var d = new Date((ms == null ? Date.now() : ms) + 9 * 3600 * 1000);
+    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) +
+      'T' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds()) + '+09:00';
+  }
+  function backupDateLabel(iso) {
+    var t = Date.parse(iso);
+    if (!isNaN(t)) return ymdFromMs(t);
+    return todayStr();
+  }
+  function renderBackupStatus() {
+    var el = document.getElementById('backupStatus');
+    if (!el) return;
+    if (!backupStatus) { el.textContent = ''; el.className = 'backup-status'; return; }
+    el.textContent = backupStatus.msg;
+    el.className = 'backup-status ' + (backupStatus.kind || '');
+  }
+  function setBackupStatus(msg, kind) {
+    backupStatus = { msg: msg, kind: kind || '' };
+    renderBackupStatus();
+  }
+  function countBackupRecords(s) {
+    var reviewed = 0, studyTotal = 0, custom = 0;
+    if (s && s.review && typeof s.review === 'object') {
+      Object.keys(s.review).forEach(function (id) {
+        if (s.review[id] && (+s.review[id].totalCount || 0) > 0) reviewed++;
+      });
+    }
+    if (s && s.studyLogs && typeof s.studyLogs === 'object') {
+      Object.keys(s.studyLogs).forEach(function (k) {
+        if (Array.isArray(s.studyLogs[k])) studyTotal += s.studyLogs[k].length;
+      });
+    }
+    if (s && s.customEn && typeof s.customEn === 'object') custom = Object.keys(s.customEn).length;
+    return { reviewed: reviewed, studyTotal: studyTotal, custom: custom };
+  }
+  function buildBackup() {
+    var snap = JSON.parse(JSON.stringify({
+      customEn: state.customEn || {},
+      studyLogs: state.studyLogs || {},
+      review: state.review || {},
+      undo: normalizeUndo(state.undo),
+      lastDay: state.lastDay || null,
+      schema: 2
+    }));
+    var c = countBackupRecords(snap);
+    return {
+      app: BACKUP_APP,
+      schemaVersion: BACKUP_VERSION,
+      exportedAt: kstIsoNow(Date.now()),
+      stateSchema: 2,
+      counts: { reviewUnits: c.reviewed, studyLogs: c.studyTotal, customEn: c.custom },
+      state: snap
+    };
+  }
+  function triggerBlobDownload(blob, filename) {
+    try {
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.position = 'fixed';
+      a.style.left = '-9999px';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        try { document.body.removeChild(a); } catch (e) {}
+        try { URL.revokeObjectURL(url); } catch (e) {}
+      }, 1500);
+      return true;
+    } catch (e) { return false; }
+  }
+  function exportBackup() {
+    saveStateNow();
+    var data = buildBackup();
+    var json = JSON.stringify(data, null, 2);
+    var fname = 'ppalmo100-backup-' + todayStr() + '.json';
+    var c = countBackupRecords(state);
+    var total = c.reviewed + c.studyTotal + c.custom;
+    var detail = '기록 ' + total + '건 · 문장 ' + c.reviewed + ' · 공부 기록 ' + c.studyTotal + '회' + (c.custom ? ' · 직접 적은 정답 ' + c.custom : '');
+    var blob = new Blob([json], { type: 'application/json' });
+    var standalone = !!(window.navigator && window.navigator.standalone === true) ||
+      !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    var shareFile = null;
+    try { if (typeof File !== 'undefined') shareFile = new File([blob], fname, { type: 'application/json' }); } catch (e) {}
+    var canShareFile = false;
+    if (standalone && shareFile && navigator.share && navigator.canShare) {
+      try { canShareFile = !!navigator.canShare({ files: [shareFile] }); } catch (e) { canShareFile = false; }
+    }
+    if (canShareFile) {
+      // 홈 화면 앱(standalone)에서는 공유 시트의 "파일에 저장"으로 확실히 보관할 수 있어요.
+      navigator.share({ files: [shareFile], title: fname }).then(function () {
+        setBackupStatus('백업 파일(' + fname + ')을 공유 시트로 열었어요. "파일에 저장"을 고르면 보관돼요. (' + detail + ')', 'ok');
+      }).catch(function (err) {
+        if (err && err.name === 'AbortError') { setBackupStatus('백업 저장을 취소했어요.', 'info'); return; }
+        if (triggerBlobDownload(blob, fname)) setBackupStatus('백업 파일을 저장했어요 (' + detail + ' · ' + fname + ')', 'ok');
+        else setBackupStatus('백업 파일을 만들지 못했어요. 다시 시도해 주세요.', 'err');
+      });
+      return;
+    }
+    if (triggerBlobDownload(blob, fname)) setBackupStatus('백업 파일을 저장했어요 (' + detail + ' · ' + fname + ')', 'ok');
+    else setBackupStatus('백업 파일을 만들지 못했어요. 다시 시도해 주세요.', 'err');
+  }
+  function hasLocalRecords(s) {
+    if (!s) return false;
+    if (s.customEn && Object.keys(s.customEn).length) return true;
+    if (s.studyLogs && Object.keys(s.studyLogs).some(function (k) { return Array.isArray(s.studyLogs[k]) && s.studyLogs[k].length > 0; })) return true;
+    if (s.review && Object.keys(s.review).some(function (id) { return s.review[id] && (+s.review[id].totalCount || 0) > 0; })) return true;
+    if (s.lastDay) return true;
+    return false;
+  }
+  function normalizeBackupState(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    var s = { customEn: {}, studyLogs: {}, review: {}, undo: [], lastDay: null, schema: 2 };
+    if (raw.customEn && typeof raw.customEn === 'object' && !Array.isArray(raw.customEn)) {
+      Object.keys(raw.customEn).forEach(function (k) {
+        if (typeof raw.customEn[k] === 'string' && raw.customEn[k].trim()) s.customEn[k] = raw.customEn[k];
+      });
+    }
+    if (raw.studyLogs && typeof raw.studyLogs === 'object' && !Array.isArray(raw.studyLogs)) {
+      Object.keys(raw.studyLogs).forEach(function (k) {
+        if (!Array.isArray(raw.studyLogs[k])) return;
+        var arr = raw.studyLogs[k].filter(function (d) { return typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d); });
+        if (arr.length) s.studyLogs[k] = arr;
+      });
+    }
+    if (raw.review && typeof raw.review === 'object' && !Array.isArray(raw.review)) {
+      Object.keys(raw.review).forEach(function (id) {
+        var r = normalizeReview(raw.review[id]);
+        if (r.totalCount > 0 || r.status || r.lastReviewed || r.nextReview) s.review[id] = r;
+      });
+    }
+    s.undo = normalizeUndo(raw.undo);
+    var ld = parseInt(raw.lastDay, 10);
+    if (ld >= 1 && ld <= DAYS.length) s.lastDay = ld;
+    return s;
+  }
+  function validateBackupObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { ok: false, reason: 'not-object' };
+    if (obj.app !== BACKUP_APP) return { ok: false, reason: 'wrong-app' };
+    var ver = parseInt(obj.schemaVersion, 10);
+    if (!ver || ver < 1) return { ok: false, reason: 'bad-version' };
+    if (ver > BACKUP_VERSION) return { ok: false, reason: 'newer-version' };
+    var st = obj.state;
+    if (!st || typeof st !== 'object' || Array.isArray(st)) return { ok: false, reason: 'no-state' };
+    if (st.schema != null && +st.schema !== 2) return { ok: false, reason: 'unsupported-state-schema' };
+    if (!st.review && !st.customEn && !st.studyLogs) return { ok: false, reason: 'no-state-data' };
+    if ((st.review != null && (typeof st.review !== 'object' || Array.isArray(st.review))) ||
+        (st.customEn != null && (typeof st.customEn !== 'object' || Array.isArray(st.customEn))) ||
+        (st.studyLogs != null && (typeof st.studyLogs !== 'object' || Array.isArray(st.studyLogs)))) return { ok: false, reason: 'bad-state' };
+    var normalized = normalizeBackupState(st);
+    if (!normalized) return { ok: false, reason: 'bad-state' };
+    return { ok: true, state: normalized };
+  }
+  function importErrorText(reason) {
+    if (reason === 'wrong-app') return '빨모쌤기초100 백업 파일이 아니에요. "💾 백업 저장"으로 만든 .json 파일을 골라 주세요.';
+    if (reason === 'newer-version') return '이 백업 파일은 더 새로운 버전에서 만든 파일이에요. 앱을 새로고침한 뒤 다시 시도해 주세요.';
+    if (reason === 'unsupported-state-schema') return '이 백업 파일은 지금 버전에서 복원할 수 없는 형식이에요.';
+    if (reason === 'no-state' || reason === 'no-state-data' || reason === 'bad-state') return '백업 파일 내용이 올바르지 않아요.';
+    if (reason === 'bad-version') return '백업 파일의 버전 정보가 올바르지 않아요.';
+    return '백업 파일 내용이 올바르지 않아요.';
+  }
+  function handleBackupFile(input) {
+    var file = input && input.files && input.files[0];
+    if (input) input.value = '';
+    if (!file) return;
+    function failImport(why) {
+      setBackupStatus('⚠️ ' + why + ' 기존 기록은 그대로 두었어요.', 'err');
+      showToast('⚠️ 백업 파일을 불러오지 못했어요', null, 3200);
+    }
+    if (file.size > BACKUP_MAX_BYTES) { failImport('파일이 너무 커요(5MB 초과). 백업 파일이 맞는지 확인해 주세요.'); return; }
+    var reader = new FileReader();
+    reader.onerror = function () { failImport('파일을 읽지 못했어요. 다시 시도해 주세요.'); };
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      var obj;
+      try { obj = JSON.parse(text); }
+      catch (e) { failImport('JSON 파일을 읽을 수 없어요. 손상된 파일인 것 같아요.'); return; }
+      var v = validateBackupObject(obj);
+      if (!v.ok) { failImport(importErrorText(v.reason)); return; }
+      var c = countBackupRecords(v.state);
+      var exportYmd = backupDateLabel(obj.exportedAt);
+      var bits = c.reviewed + '개 문장' + (c.studyTotal ? ' · 공부 기록 ' + c.studyTotal + '회' : '') + (c.custom ? ' · 직접 적은 정답 ' + c.custom + '개' : '');
+      if (hasLocalRecords(state)) {
+        var msg = '백업 파일(' + exportYmd + ', 문장 ' + c.reviewed + '개 기록)로 복원할까요?\n현재 기기의 기록이 이 백업으로 바뀝니다.';
+        if (!window.confirm(msg)) {
+          setBackupStatus('백업 불러오기를 취소했어요. 기존 기록은 그대로예요.', 'info');
+          return;
+        }
+      }
+      var prev = state;
+      state = v.state;
+      if (!saveStateNow()) {
+        state = prev;
+        failImport('기기에 기록을 저장하지 못했어요(저장 공간 부족).');
+        return;
+      }
+      route();
+      setBackupStatus('백업을 불러왔어요 (' + exportYmd + ' 백업 · ' + bits + ')', 'ok');
+      showToast('📂 백업을 불러왔어요 (' + c.reviewed + '개 문장 기록)', null, 3200);
+    };
+    reader.readAsText(file);
   }
 
   /* ---------------- router ---------------- */
